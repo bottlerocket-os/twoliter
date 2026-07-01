@@ -139,6 +139,7 @@ pub struct AwsConfig {
     pub region: HashMap<String, AwsRegionConfig>,
     pub ssm_prefix: Option<String>,
     pub s3: Option<HashMap<String, S3Config>>,
+    pub ecr: Option<EcrConfig>,
 }
 
 /// AWS region-specific configuration
@@ -146,6 +147,29 @@ pub struct AwsConfig {
 #[serde(deny_unknown_fields)]
 pub struct AwsRegionConfig {
     pub role: Option<String>,
+}
+
+/// Container images published by the `ecr` subcommand
+#[derive(Debug, Default, Deserialize, Serialize, PartialEq, Eq, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct EcrConfig {
+    // Images to publish, keyed by ECR repository name.
+    #[serde(default, rename = "image")]
+    pub images: HashMap<String, EcrImage>,
+}
+
+/// A single container image to publish
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct EcrImage {
+    // Overrides the tag of a `source_uri`; if omitted, the tag is taken from the `source_uri`.
+    // Required with `source_archive`.
+    pub tag: Option<String>,
+    // Exactly one of `source_uri` and `source_archive` must be set (enforced when images are
+    // resolved).
+    pub source_uri: Option<String>,
+    // Relative paths are resolved against the current working directory.
+    pub source_archive: Option<PathBuf>,
 }
 
 /// Location of signing keys
@@ -572,4 +596,43 @@ fn repo_expiration_deserialization_test() {
         .join("repo-expiration")
         .join("2w-2w-1w.toml");
     let _ = RepoExpirationPolicy::from_path(path).unwrap();
+}
+
+#[test]
+fn ecr_config_source_deserialization_test() {
+    let config: EcrConfig = toml::from_str(
+        r#"
+[image.bottlerocket-admin]
+source_uri = "public.ecr.aws/bottlerocket/bottlerocket-admin:v0.20.0"
+
+[image.bottlerocket-control]
+tag = "v0.6.1"
+source_archive = "build/control.tar"
+"#,
+    )
+    .unwrap();
+    assert_eq!(config.images.len(), 2);
+    let admin = &config.images["bottlerocket-admin"];
+    assert_eq!(admin.tag, None);
+    assert_eq!(
+        admin.source_uri.as_deref(),
+        Some("public.ecr.aws/bottlerocket/bottlerocket-admin:v0.20.0")
+    );
+    assert_eq!(
+        config.images["bottlerocket-control"].source_archive,
+        Some(PathBuf::from("build/control.tar"))
+    );
+}
+
+#[test]
+fn ecr_config_rejects_unknown_image_fields() {
+    // An unknown key, such as a kebab-case source-archive, must be rejected rather than ignored.
+    let result = toml::from_str::<EcrConfig>(
+        r#"
+[image.bottlerocket-control]
+tag = "v0.6.1"
+source-archive = "build/control.tar"
+"#,
+    );
+    assert!(result.is_err());
 }
