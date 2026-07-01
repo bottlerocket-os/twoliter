@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs::File;
 use std::path::Path;
 
@@ -22,6 +23,31 @@ impl CraneCLI {
             [&["-v"], cmd].concat()
         } else {
             cmd.into()
+        }
+    }
+
+    /// Pushes an OCI layout directory to `uri`.
+    ///
+    /// Without credentials, crane uses the ambient credential chain and streams its output. With
+    /// credentials, its output is captured instead, so a failure's reason lands in the error and
+    /// doesn't interleave with the caller's own progress output. The inherited session token is
+    /// also cleared, so crane can't pair the given keys with a stale one.
+    async fn push(
+        &self,
+        layout_path: &str,
+        uri: &str,
+        credentials: Option<&HashMap<&str, &str>>,
+    ) -> Result<()> {
+        let args = Self::crane_cmd(&["push", layout_path, uri]);
+        let error_msg = format!("failed to push image {uri}");
+        match credentials {
+            Some(env) => {
+                self.cli
+                    .output_with_env(&args, env, &["AWS_SESSION_TOKEN"], error_msg)
+                    .await?;
+                Ok(())
+            }
+            None => self.cli.spawn(&args, error_msg).await,
         }
     }
 }
@@ -61,7 +87,12 @@ impl ImageToolImpl for CraneCLI {
         Ok(image_view.config)
     }
 
-    async fn push_oci_archive(&self, path: &Path, uri: &str) -> Result<()> {
+    async fn push_oci_archive(
+        &self,
+        path: &Path,
+        uri: &str,
+        credentials: Option<&HashMap<&str, &str>>,
+    ) -> Result<()> {
         let temp_dir = TempDir::new_in(path.parent().unwrap()).context(error::CraneTempSnafu)?;
 
         let mut oci_file = File::open(path).context(error::ArchiveReadSnafu)?;
@@ -70,12 +101,18 @@ impl ImageToolImpl for CraneCLI {
         oci_archive
             .unpack(temp_dir.path())
             .context(error::ArchiveExtractSnafu)?;
-        self.cli
-            .spawn(
-                &Self::crane_cmd(&["push", &temp_dir.path().to_string_lossy(), uri]),
-                format!("failed to push image {uri}"),
-            )
-            .await
+        let layout_path = temp_dir.path().to_string_lossy().to_string();
+        self.push(&layout_path, uri, credentials).await
+    }
+
+    async fn push_oci_layout(
+        &self,
+        path: &Path,
+        uri: &str,
+        credentials: Option<&HashMap<&str, &str>>,
+    ) -> Result<()> {
+        let layout_path = path.to_string_lossy().to_string();
+        self.push(&layout_path, uri, credentials).await
     }
 
     async fn push_multi_platform_manifest(
