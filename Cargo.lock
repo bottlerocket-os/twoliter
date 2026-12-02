@@ -3942,6 +3942,7 @@ dependencies = [
  "cpio",
  "ext4-view",
  "fatfs",
+ "flate2",
  "gptman",
  "hex",
  "hmac",
@@ -3958,6 +3959,7 @@ dependencies = [
  "tar",
  "tempfile",
  "tokio",
+ "x509-cert",
  "zstd",
 ]
 

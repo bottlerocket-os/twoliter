@@ -695,7 +695,8 @@ fn summary(report: &Report, verbose: bool) -> String {
     out.push(String::new());
     out.push(wrap(
         "Differences are rebuilt vs published. FAIL fails verification; note is a difference \
-         explained by a Go build ID or repository metadata regenerated from the published \
+         explained by a Go build ID, a per-build module signature or the kernel's per-build \
+         module signing certificate, or repository metadata regenerated from the published \
          packages. --verbose lists every difference.",
         0,
     ));
@@ -714,6 +715,8 @@ fn summary(report: &Report, verbose: bool) -> String {
 mod tests {
     use super::*;
     use crate::goelf::tests::{go_elf, PUBLISHED, REBUILT};
+    use crate::kernel::tests::x86_image;
+    use crate::kmod::tests::sign;
     use crate::rpm::tests::package;
     use tempfile::TempDir;
 
@@ -844,6 +847,16 @@ mod tests {
         package(files)
     }
 
+    /// A kernel package whose kernel image and module are signed with the per-build key `key`.
+    fn kernel(key: u8) -> Vec<u8> {
+        let image = x86_image(key, key, b"x");
+        let module = sign(b"\x7fELF xfs", &[key; 16]);
+        rpm(&[
+            ("/boot/vmlinuz", 0o100644, &image),
+            ("/lib/modules/xfs.ko", 0o100644, &module),
+        ])
+    }
+
     /// A package holding a Go binary with the rebuilt or the published build ID.
     fn go_tool(published: bool) -> Vec<u8> {
         let tool = if published {
@@ -863,6 +876,14 @@ mod tests {
             },
             false,
         )
+    }
+
+    fn statuses(report: &ArchReport) -> Vec<(&str, Status)> {
+        report
+            .differences
+            .iter()
+            .map(|d| (d.item.as_str(), d.status))
+            .collect()
     }
 
     #[test]
@@ -935,6 +956,62 @@ mod tests {
             "{text}"
         );
         assert!(text.ends_with("Result: FAILED\n"));
+    }
+
+    /// A rebuilt and a published kit whose kernel differs only in its signing key.
+    fn kernel_kits(regenerated: Files) -> ArchReport {
+        let (rebuilt_kernel, published_kernel) = (kernel(1), kernel(2));
+        compare_layouts(
+            &[
+                ("Packages/kernel", &[("kernel.rpm", &rebuilt_kernel)]),
+                (
+                    "repodata",
+                    &[("abc-primary.xml.zst", b"a"), ("repomd.xml", b"x")],
+                ),
+            ],
+            &[
+                ("Packages/kernel", &[("kernel.rpm", &published_kernel)]),
+                (
+                    "repodata",
+                    &[("def-primary.xml.zst", b"d"), ("repomd.xml", b"y")],
+                ),
+            ],
+            Some(regenerated),
+        )
+    }
+
+    const REGENERATED: Files = &[("def-primary.xml.zst", b"d"), ("repomd.xml", b"y")];
+
+    #[test]
+    fn expected_kernel_differences_verify() {
+        let report = kernel_kits(REGENERATED);
+        assert_eq!(report.status, Status::ExpectedDifference, "{report:#?}");
+        assert_eq!(
+            statuses(&report),
+            [
+                ("Packages/kernel", Status::ExpectedDifference),
+                (REPODATA, Status::ExpectedDifference)
+            ]
+        );
+        let text = summarize(report);
+        assert!(text.contains("note  Packages/kernel: layer "), "{text}");
+        assert!(!text.contains("kernel.rpm"), "{text}");
+        assert!(text.ends_with("Result: VERIFIED\n"));
+    }
+
+    #[test]
+    fn repodata_must_be_regenerated_from_the_published_packages() {
+        let regenerations: [Files; 3] = [
+            // The rebuilt metadata, rather than what the published packages give.
+            &[("abc-primary.xml.zst", b"a"), ("repomd.xml", b"x")],
+            &[("def-primary.xml.zst", b"d"), ("repomd.xml", b"x")],
+            &[("def-primary.xml.zst", b"d")],
+        ];
+        for regenerated in regenerations {
+            let report = kernel_kits(regenerated);
+            assert_eq!(report.status, Status::Mismatch, "{regenerated:?}");
+            assert_eq!(statuses(&report)[1], (REPODATA, Status::Mismatch));
+        }
     }
 
     #[test]

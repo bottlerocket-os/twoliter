@@ -2,14 +2,15 @@
 //!
 //! The zstd cpio payloads are walked in lockstep, the rebuilt one as the reference: every entry
 //! header must be equal apart from the file size, and every file's contents too, unless a rule
-//! accepts the difference (Go build IDs). Header tags must be equal, except those derived from the
-//! payload, which are recomputed from the published payload; FILECLASS and CLASSDICT, libmagic
-//! descriptions that include ELF build IDs, are not compared. The signature header must have the
-//! rebuilt one's tags, and its header digests must match.
+//! accepts the difference (Go build IDs, kernel module signatures, the certificate in
+//! `/boot/vmlinuz`). Header tags must be equal, except those derived from the payload, which are
+//! recomputed from the published payload; FILECLASS and CLASSDICT, libmagic descriptions that
+//! include ELF build IDs, are not compared. The signature header must have the rebuilt one's tags,
+//! and its header digests must match.
 
 use crate::error::Result;
 use crate::fsfiles::{self, FileReport, Status};
-use crate::goelf;
+use crate::{goelf, kernel, kmod};
 use num_traits::FromPrimitive;
 use rpm::{CompressionType, DigestStatus, IndexData, IndexSignatureTag as Sig, IndexTag as Tag};
 use serde::Serialize;
@@ -20,6 +21,9 @@ use std::io::Read;
 
 /// Tag values shown longer than this are truncated.
 const MAX_SHOWN_VALUE: usize = 512;
+
+/// The kernel image, whose module signing certificate differs per build.
+const VMLINUZ: &str = "/boot/vmlinuz";
 
 type Tags = BTreeMap<u32, IndexData>;
 
@@ -114,9 +118,23 @@ fn sha256(data: &[u8]) -> String {
 }
 
 /// Whether a rule accepts the difference between a rebuilt and a published regular file, and why.
-fn compare_contents(rebuilt: &[u8], published: &[u8]) -> (Status, String) {
+fn compare_contents(path: &str, rebuilt: &[u8], published: &[u8]) -> (Status, String) {
     let (expected, mismatch) = (Status::ExpectedDifference, Status::Mismatch);
-    let result = if let Some(result) = goelf::compare_go_binaries(rebuilt, published) {
+    let result = if path == VMLINUZ {
+        kernel::compare_vmlinuz(rebuilt, published)
+    } else if kmod::is_module(path.as_bytes()) {
+        let body = |data| -> Result<_> {
+            let module = kmod::decompress(path.as_bytes(), data)?;
+            Ok(kmod::split_signature(&module)?.map(|(body, _)| body.to_vec()))
+        };
+        match (body(rebuilt), body(published)) {
+            (Ok(Some(r)), Ok(Some(p))) if r == p => {
+                return (expected, "differs only in its module signature".into())
+            }
+            (Err(e), _) | (_, Err(e)) => Err(e),
+            _ => return (mismatch, "module differs beyond its signature".into()),
+        }
+    } else if let Some(result) = goelf::compare_go_binaries(rebuilt, published) {
         result
     } else {
         let digest = |d: &[u8]| format!("{} bytes, sha256 {}", d.len(), sha256(d));
@@ -183,7 +201,7 @@ fn walk(rebuilt: &[u8], published: &[u8]) -> Result<Walk> {
             out.delta += pc.len() as i128 - rc.len() as i128;
             out.changed
                 .insert(path.clone(), (pc.len() as u64, sha256(&pc)));
-            compare_contents(&rc, &pc)
+            compare_contents(&path, &rc, &pc)
         } else {
             let detail = format!("{} vs {}", fsfiles::display(&rc), fsfiles::display(&pc));
             (Status::Mismatch, format!("contents differ: {detail}"))
@@ -364,7 +382,7 @@ pub fn compare(rebuilt: &[u8], published: &[u8]) -> Result<PackageReport> {
         let detail = format!("{tags} header tags and {mismatches} of {n} differing files differ");
         (Status::Mismatch, detail)
     } else if n > 0 {
-        let detail = format!("{n} files differ only in Go build IDs");
+        let detail = format!("{n} files differ only in Go build IDs or kernel signing");
         (Status::ExpectedDifference, detail)
     } else if rebuilt.rpm.payload == published.rpm.payload {
         (Status::Match, "identical".to_string())
@@ -384,6 +402,8 @@ pub fn compare(rebuilt: &[u8], published: &[u8]) -> Result<PackageReport> {
 pub(crate) mod tests {
     use super::*;
     use crate::goelf::tests::{go_elf, PUBLISHED, REBUILT};
+    use crate::kernel::tests::x86_image;
+    use crate::kmod::tests::sign;
     use rpm::{HeaderEntry, IndexData::*, Lead, PackageMetadata};
 
     /// A file in a test package: path, mode and contents.
@@ -515,11 +535,43 @@ pub(crate) mod tests {
     }
 
     const TOOL: &str = "/usr/bin/tool";
+    const MODULE: &str = "/lib/modules/xfs.ko";
+
+    #[test]
+    fn expected_differences() {
+        let (r_tool, p_tool) = (
+            go_elf(REBUILT, &[1; 20], b"code"),
+            go_elf(PUBLISHED, &[2; 20], b"code"),
+        );
+        let (r_module, p_module) = (
+            sign(b"\x7fELF xfs", b"key 1"),
+            sign(b"\x7fELF xfs", b"key 2"),
+        );
+        let (r_kernel, p_kernel) = (x86_image(1, 1, b"x"), x86_image(2, 2, b"x"));
+        let conf: FileSpec = ("/etc/conf", 0o100644, b"conf");
+        assert_eq!(compare_files(&[conf], &[conf]).status, Status::Match);
+        let report = compare_files(
+            &[
+                (TOOL, 0o100755, &r_tool),
+                (MODULE, 0o100644, &r_module),
+                (VMLINUZ, 0o100644, &r_kernel),
+                conf,
+            ],
+            &[
+                (TOOL, 0o100755, &p_tool),
+                (MODULE, 0o100644, &p_module),
+                (VMLINUZ, 0o100644, &p_kernel),
+                conf,
+            ],
+        );
+        assert_eq!(report.status, Status::ExpectedDifference, "{report:?}");
+        assert_eq!(report.files.len(), 3);
+    }
 
     #[test]
     fn other_payload_differences_fail() {
         let (a, b): (FileSpec, FileSpec) = (("/a", 0o100644, b"a"), ("/b", 0o100644, b"b"));
-        let cases: [(&[FileSpec], &[FileSpec], &str); 5] = [
+        let cases: [(&[FileSpec], &[FileSpec], &str); 6] = [
             (
                 &[(TOOL, 0o100755, b"rebuilt")],
                 &[(TOOL, 0o100755, b"publish")],
@@ -529,6 +581,11 @@ pub(crate) mod tests {
                 &[("/l", 0o120777, b"a")],
                 &[("/l", 0o120777, b"b")],
                 "contents differ: a vs b",
+            ),
+            (
+                &[(MODULE, 0o100644, &sign(b"\x7fELF", b"k"))],
+                &[(MODULE, 0o100644, b"\x7fELF")],
+                "module differs",
             ),
             (
                 &[(TOOL, 0o100755, b"x")],
