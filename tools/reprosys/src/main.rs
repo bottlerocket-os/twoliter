@@ -8,6 +8,7 @@ mod erofs;
 mod error;
 mod eventlog;
 mod fsfiles;
+mod goelf;
 mod kit;
 mod pe;
 mod rpm;

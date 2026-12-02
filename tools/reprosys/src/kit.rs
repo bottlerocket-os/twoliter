@@ -695,7 +695,8 @@ fn summary(report: &Report, verbose: bool) -> String {
     out.push(String::new());
     out.push(wrap(
         "Differences are rebuilt vs published. FAIL fails verification; note is a difference \
-         explained by repository metadata regenerated from the published packages. --verbose lists every difference.",
+         explained by a Go build ID or repository metadata regenerated from the published \
+         packages. --verbose lists every difference.",
         0,
     ));
     out.push(format!(
@@ -712,6 +713,7 @@ fn summary(report: &Report, verbose: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::goelf::tests::{go_elf, PUBLISHED, REBUILT};
     use crate::rpm::tests::package;
     use tempfile::TempDir;
 
@@ -842,6 +844,16 @@ mod tests {
         package(files)
     }
 
+    /// A package holding a Go binary with the rebuilt or the published build ID.
+    fn go_tool(published: bool) -> Vec<u8> {
+        let tool = if published {
+            go_elf(PUBLISHED, &[2; 20], b"code")
+        } else {
+            go_elf(REBUILT, &[1; 20], b"code")
+        };
+        rpm(&[("/usr/bin/tool", 0o100755, &tool)])
+    }
+
     fn summarize(report: ArchReport) -> String {
         let failed = report.status == Status::Mismatch;
         summary(
@@ -874,12 +886,14 @@ mod tests {
             &[
                 ("Packages/bash", &[("bash.rpm", &rebuilt_bash)]),
                 ("Packages/glibc", &[("glibc.rpm", b"glibc")]),
+                ("Packages/tool", &[("tool.rpm", &go_tool(false))]),
                 ("repodata", &[("repomd.xml", b"repomd rebuilt")]),
             ],
             &[
                 ("Packages/bash", &[("bash.rpm", &published_bash)]),
                 ("Packages/glibc", &[("glibc.rpm", b"glibc")]),
                 ("Packages/old", &[("old.rpm", b"old")]),
+                ("Packages/tool", &[("tool.rpm", &go_tool(true))]),
                 ("repodata", &[("repomd.xml", b"repomd")]),
             ],
             "2026-10-21T00:00:00Z",
@@ -891,7 +905,13 @@ mod tests {
         let items: Vec<&str> = report.differences.iter().map(|d| d.item.as_str()).collect();
         assert_eq!(
             items,
-            ["config", "Packages/bash", "Packages/old", "repodata"]
+            [
+                "config",
+                "Packages/bash",
+                "Packages/old",
+                "Packages/tool",
+                "repodata"
+            ]
         );
         assert!(report.differences[0].detail.starts_with("config differs"));
         let bash = &report.differences[1].files;
@@ -899,18 +919,115 @@ mod tests {
         assert_eq!(bash[0].path, "Packages/bash/bash.rpm");
         assert_eq!(bash[0].package.files[0].path, "/usr/bin/bash");
         assert_eq!(report.differences[2].detail, "only in the published kit");
-        let repodata = &report.differences[3].files[0];
+        let repodata = &report.differences[4].files[0];
         assert!(repodata
             .package
             .detail
             .contains("no repository metadata was regenerated"));
 
-        // The summary lists failures with their files, and not what matches.
+        // The summary lists failures first, and expected differences without their files.
         let text = summarize(report);
-        assert!(text.contains("FAIL  Packages/bash:"), "{text}");
+        let fail = text.find("FAIL  Packages/bash:").unwrap();
+        assert!(fail < text.find("note  Packages/tool:").unwrap(), "{text}");
         assert!(text.contains("    FAIL  /usr/bin/bash:"), "{text}");
-        assert!(!text.contains("glibc"), "{text}");
+        assert!(
+            !text.contains("glibc") && !text.contains("tool.rpm"),
+            "{text}"
+        );
         assert!(text.ends_with("Result: FAILED\n"));
+    }
+
+    #[test]
+    fn repodata_attributes_must_match_the_rebuilt_layer() {
+        let (rebuilt, published) = (go_tool(false), go_tool(true));
+        let report = compare_edited(
+            &[
+                ("Packages/tool", &[("tool.rpm", &rebuilt)]),
+                ("repodata", &[("repomd.xml", b"x")]),
+            ],
+            &[
+                ("Packages/tool", &[("tool.rpm", &published)]),
+                ("repodata", &[("repomd.xml", b"y")]),
+            ],
+            CREATED,
+            Some(&[("repomd.xml", b"y")]),
+            |_| {},
+            |_| {},
+        );
+        // The Go build ID is the only difference: a core kit verifies.
+        assert_eq!(report.status, Status::ExpectedDifference, "{report:#?}");
+
+        // The published files are the regenerated ones, but the rebuilt layer has another entry.
+        let report = compare_layouts(
+            &[
+                ("Packages/tool", &[("tool.rpm", &rebuilt)]),
+                ("repodata", &[("repomd.xml", b"x"), ("other.xml", b"o")]),
+            ],
+            &[
+                ("Packages/tool", &[("tool.rpm", &published)]),
+                ("repodata", &[("repomd.xml", b"y")]),
+            ],
+            Some(&[("repomd.xml", b"y")]),
+        );
+        assert_eq!(report.status, Status::Mismatch, "{report:#?}");
+        let repodata = &report.differences[1].files;
+        assert_eq!(repodata.len(), 1, "{repodata:#?}");
+        assert!(repodata[0].package.detail.contains("tar attributes"));
+    }
+
+    #[test]
+    fn tampered_diff_ids_fail() {
+        let (rebuilt, published) = (go_tool(false), go_tool(true));
+        let report = compare_edited(
+            &[("Packages/tool", &[("tool.rpm", &rebuilt)])],
+            &[("Packages/tool", &[("tool.rpm", &published)])],
+            CREATED,
+            None,
+            |_| {},
+            |config| config["rootfs"]["diff_ids"] = serde_json::json!([]),
+        );
+        assert_eq!(report.status, Status::Mismatch);
+        assert!(
+            report.differences[0].detail.contains("diff_ids"),
+            "{report:#?}"
+        );
+    }
+
+    #[test]
+    fn manifest_differences_beside_expected_layers_fail() {
+        let (rebuilt, published) = (go_tool(false), go_tool(true));
+        let compare_kits = |edit: fn(&mut Value)| {
+            compare_edited(
+                &[
+                    ("Packages/glibc", &[("glibc.rpm", b"glibc")]),
+                    ("Packages/tool", &[("tool.rpm", &rebuilt)]),
+                    ("repodata", &[("repomd.xml", b"x")]),
+                ],
+                &[
+                    ("Packages/glibc", &[("glibc.rpm", b"glibc")]),
+                    ("Packages/tool", &[("tool.rpm", &published)]),
+                    ("repodata", &[("repomd.xml", b"y")]),
+                ],
+                CREATED,
+                Some(&[("repomd.xml", b"y")]),
+                edit,
+                |_| {},
+            )
+        };
+        let report = compare_kits(|_| {});
+        assert_eq!(report.status, Status::ExpectedDifference, "{report:#?}");
+
+        let edits: [fn(&mut Value); 3] = [
+            |m| m["layers"].as_array_mut().unwrap().swap(0, 1),
+            |m| m["annotations"] = serde_json::json!({ "extra": "x" }),
+            |m| m["layers"][0]["mediaType"] = "application/x-other".into(),
+        ];
+        for edit in edits {
+            let report = compare_kits(edit);
+            assert_eq!(report.status, Status::Mismatch, "{report:#?}");
+            let manifest = report.differences.iter().find(|d| d.item == "manifest");
+            assert!(manifest.is_some(), "{report:#?}");
+        }
     }
 
     #[test]
