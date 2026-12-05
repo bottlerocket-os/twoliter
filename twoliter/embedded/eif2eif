@@ -340,7 +340,7 @@ INPUT_EIF_JSON="$(/host/build/tools/eif-builder describe --input "${INPUT_EIF}" 
 
 read_metadata_field() {
   local path="${1:?}"
-  local fallback="${2:?}"
+  local fallback="${2?}"  # may be empty
   local value
   value="$(jq -r "${path} // \"${fallback}\"" <<<"${INPUT_EIF_JSON}")"
   if [[ -z "${value}" || "${value}" == "null" ]]; then
