@@ -641,16 +641,7 @@ dd if="${VERITY_IMAGE}" of="${OS_IMAGE}" conv=notrunc bs=1M seek="${partoff["HAS
 
 # Combine any bootconfig snippets in /boot for later use, then clean up.
 if [[ -d "${BOOT_MOUNT}/boot-config.d" ]]; then
-  # Verify all bootconfig snippets are single-line key=value format
-  if grep -E '^\s*[^#].*([:+]=|[{]|[,]\s*$)' "${BOOT_MOUNT}/boot-config.d"/* 2>/dev/null; then
-    echo "ERROR: bootconfig snippets must be single-line 'key = value' format" >&2
-    echo "Unsupported: braces, multi-line arrays, := and += operators" >&2
-    exit 1
-  fi
-
-  # Concatenate snippets in file name order, so a later snippet's assignment of a key wins.
-  find "${BOOT_MOUNT}/boot-config.d" -type f -mindepth 1 -maxdepth 1 -print0 |
-    sort -z | xargs -0 cat >"${BOOTCONFIG_INPUT}"
+  collect_bootconfig_snippets "${BOOT_MOUNT}/boot-config.d" "${BOOTCONFIG_INPUT}" || exit 1
 
   if [[ "${UKI_IMAGE}" == "yes" ]]; then
     # Keep only the last assignment of a repeated key, which `bootconfig -a` rejects.

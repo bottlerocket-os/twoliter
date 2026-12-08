@@ -287,6 +287,12 @@ uefi-secure-boot = true
 the kernel at runtime. It also causes alternate versions of Go and Rust programs that use
 FIPS-compliant ciphers to be included in the image.
 
+With `image-format = "eif"`, which has no bootconfig initrd, the `/boot/boot-config.d`
+snippets are flattened into the kernel command line, and the build fails unless the last
+`fips=` the kernel parses is `fips=1`. The embedded kernel and its `.hmac` are installed at
+`/boot/vmlinuz` in the dm-verity root filesystem for the guest's integrity check. The core
+kit's fipscheck chain must support standalone images.
+
 ```ignore
 [package.metadata.build-variant.image-features]
 fips = true
@@ -435,6 +441,7 @@ impl Manifest {
     /// 4. Not name the host variant itself.
     /// 5. Use a name and path free of `:` and newline characters, which are reserved as
     ///    field/record separators in the `GUEST_IMAGES` build-arg passed to the image stage.
+    /// 6. Enable the `fips` image feature if this host does; guests never inherit features.
     ///
     /// Returns an empty vector if the manifest declares no `guest-images`.
     pub fn guest_image_variant_deps(&self) -> Result<Vec<(String, PathBuf)>> {
@@ -460,13 +467,17 @@ impl Manifest {
             .graph
             .metadata(&id)
             .context(error::CargoPackageQuerySnafuSnafu { id: id.clone() })?;
-        let direct_build_dep_variants: HashSet<String> = host_metadata
+        let direct_build_dep_variants: HashMap<String, PackageMetadata> = host_metadata
             .direct_links()
             .filter(|link| link.build().is_present())
             .map(|link| link.to())
             .filter(|to| is_manifest_type(to, BuildType::Variant))
-            .filter_map(|to| filter_map_to_name(host_name, &to))
+            .filter_map(|to| filter_map_to_name(host_name, &to).map(|name| (name, to)))
             .collect();
+        let host_is_fips = self
+            .info()
+            .image_features()
+            .is_some_and(|features| features.contains(&ImageFeature::Fips));
 
         // To produce a more actionable error, also gather every *transitively reachable*
         // variant so we can distinguish "missing" from "transitive only".
@@ -484,7 +495,7 @@ impl Manifest {
 
         let mut resolved = Vec::with_capacity(guest_images.len());
         for (guest, path) in guest_images.iter() {
-            if !direct_build_dep_variants.contains(guest) {
+            let Some(guest_metadata) = direct_build_dep_variants.get(guest) else {
                 if reachable_variants.contains(guest) {
                     return Err(error::GuestImagesNotDirectBuildDepSnafu {
                         name: host_name.to_string(),
@@ -499,6 +510,18 @@ impl Manifest {
                 }
                 .build()
                 .into());
+            };
+            if host_is_fips {
+                let guest_info = ManifestInfo::new(guest_metadata.manifest_path())?;
+                ensure!(
+                    guest_info
+                        .image_features()
+                        .is_some_and(|features| features.contains(&ImageFeature::Fips)),
+                    error::GuestImagesFipsMismatchSnafu {
+                        name: host_name.to_string(),
+                        guest: guest.clone(),
+                    }
+                );
             }
             resolved.push((guest.clone(), path.clone()));
         }
@@ -1080,7 +1103,8 @@ where
 /// this (host) variant's root filesystem. During the host's image build stage, each guest's
 /// `build/images/<arch>-<guest>/<version>/` directory is copied recursively into the install
 /// path. The guest variant must be declared as a `[build-dependencies]` of this host variant
-/// so that Cargo builds it first; otherwise the host build fails.
+/// so that Cargo builds it first; otherwise the host build fails. A host with the `fips` image
+/// feature may only embed guests that also enable it.
 ///
 /// Example `Cargo.toml` snippet:
 /// ```ignore
@@ -3013,15 +3037,130 @@ middle-kit = {{ path = "../../kits/middle-kit" }}
         }
     }
 
+    /// Run `guest_image_variant_deps` on `host`, with `host` and `direct` given these
+    /// `image-features` bodies (empty for none).
+    fn guest_image_variant_deps_with_features(
+        host_features: &str,
+        guest_features: &str,
+    ) -> Result<Vec<(String, PathBuf)>> {
+        let section = |body: &str| {
+            if body.is_empty() {
+                String::new()
+            } else {
+                format!("\n[package.metadata.build-variant.image-features]\n{body}\n")
+            }
+        };
+        let host_toml = format!(
+            r#"
+[package]
+name = "host"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "../../lib.rs"
+
+[package.metadata.build-variant]
+included-packages = []
+kernel-parameters = []
+{features}
+[package.metadata.build-variant.guest-images]
+direct = "/usr/share/bottlerocket/guests/direct"
+
+[build-dependencies]
+direct = {{ path = "../direct" }}
+middle-kit = {{ path = "../../kits/middle-kit" }}
+"#,
+            features = section(host_features)
+        );
+        let direct_toml = format!(
+            r#"
+[package]
+name = "direct"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "../../lib.rs"
+
+[package.metadata.build-variant]
+included-packages = []
+kernel-parameters = []
+{features}"#,
+            features = section(guest_features)
+        );
+        let temp = TempDir::new().unwrap();
+        let workspace_root = stage_graph_fixture_with_overrides(
+            &temp,
+            &[
+                ("variants/host/Cargo.toml", &host_toml),
+                ("variants/direct/Cargo.toml", &direct_toml),
+            ],
+        );
+        // See `test_guest_image_variant_deps_rejects_transitive_only_dep` for why
+        // symlink resolution is needed here (macOS `/var` -> `/private/var`).
+        #[allow(clippy::disallowed_methods)]
+        let manifest_path = workspace_root
+            .join("variants/host/Cargo.toml")
+            .canonicalize()
+            .unwrap();
+        let metadata_path = run_cargo_metadata(&workspace_root, &temp);
+        Manifest::new(manifest_path, metadata_path)
+            .unwrap()
+            .guest_image_variant_deps()
+    }
+
+    /// A FIPS host must not embed a guest that lacks the `fips` image feature.
+    #[test]
+    fn test_guest_image_variant_deps_rejects_non_fips_guest_of_fips_host() {
+        for guest_features in ["", "fips = false"] {
+            let err = guest_image_variant_deps_with_features("fips = true", guest_features)
+                .expect_err("non-FIPS guest of a FIPS host must be rejected");
+            let msg = format!("{err}");
+            assert!(
+                msg.contains("enables the `fips` image feature") && msg.contains("'direct'"),
+                "error must name the non-FIPS guest, got: {msg}"
+            );
+        }
+    }
+
+    /// A FIPS host may embed a FIPS guest.
+    #[test]
+    fn test_guest_image_variant_deps_accepts_fips_guest_of_fips_host() {
+        let deps = guest_image_variant_deps_with_features("fips = true", "fips = true")
+            .expect("FIPS guest of a FIPS host must be accepted");
+        assert_eq!(deps.len(), 1);
+        assert_eq!(deps[0].0, "direct");
+    }
+
+    /// A non-FIPS host may embed FIPS and non-FIPS guests.
+    #[test]
+    fn test_guest_image_variant_deps_ignores_guest_fips_for_non_fips_host() {
+        for (host_features, guest_features) in [("", "fips = true"), ("fips = false", "")] {
+            guest_image_variant_deps_with_features(host_features, guest_features).unwrap_or_else(
+                |e| panic!("non-FIPS host ({host_features:?}) must be accepted, got: {e}"),
+            );
+        }
+    }
+
     /// Stage a copy of the `guest-images-graph` fixture into `temp`, replacing
     /// `variants/host/Cargo.toml` with the supplied contents. Returns the staged workspace
     /// root. Other crates and the workspace `Cargo.toml` are copied verbatim so cargo can
     /// resolve a fresh metadata dump rooted there.
     fn stage_graph_fixture_with_host_override(temp: &TempDir, host_toml: &str) -> PathBuf {
+        stage_graph_fixture_with_overrides(temp, &[("variants/host/Cargo.toml", host_toml)])
+    }
+
+    /// Like `stage_graph_fixture_with_host_override`, for any fixture-relative paths.
+    fn stage_graph_fixture_with_overrides(temp: &TempDir, overrides: &[(&str, &str)]) -> PathBuf {
         let src = test_projects_dir().join("guest-images-graph");
         let dst = temp.path().join("guest-images-graph");
         copy_dir_all(&src, &dst);
-        fs::write(dst.join("variants/host/Cargo.toml"), host_toml).unwrap();
+        for (path, contents) in overrides {
+            fs::write(dst.join(path), contents).unwrap();
+        }
         // Force regeneration of Cargo.lock from the modified manifest. The original lockfile
         // still works (host's deps are unchanged) but if a future test mutates the dep graph,
         // dropping the lock keeps things honest.

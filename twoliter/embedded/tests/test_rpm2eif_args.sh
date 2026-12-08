@@ -40,6 +40,7 @@ run_rpm2eif() {
   local out
   out=$(
     VERSION_ID=x BUILD_ID=x IMAGE_NAME=x VARIANT=x VARIANT_NAME=x ARCH=x86_64 \
+    BUILD_ID_TIMESTAMP=0 \
     bash "${RPM2EIF}" "$@" 2>&1
   ) || true
   printf "%s" "${out}"
@@ -165,6 +166,125 @@ echo "Test 11e: reject unknown --eif-kernel-format value"
 # selector.
 assert_rejects_with "eif-kernel-format=elf rejected" "eif-kernel-format" \
   "${BASE[@]}" --eif-kernel-format=elf
+
+echo
+echo "Test 11f: accept --with-fips=yes"
+assert_passes_validation "with-fips=yes accepted" \
+  "${BASE[@]}" --with-fips=yes
+
+echo
+echo "Test 11g: accept --with-fips=no"
+assert_passes_validation "with-fips=no accepted" \
+  "${BASE[@]}" --with-fips=no
+
+echo
+echo "Test 11h: reject unknown --with-fips value"
+assert_rejects_with "with-fips=maybe rejected" "--with-fips='maybe'" \
+  "${BASE[@]}" --with-fips=maybe
+
+echo
+echo "Test 11i: FIPS cmdline guard (imghelper::check_fips_kernel_cmdline)"
+# Called directly; reaching it through rpm2eif needs a full RPM set.
+fips_guard() {
+  (
+    export IMAGE_NAME=x VARIANT=x ARCH=x86_64 VERSION_ID=x BUILD_ID=x
+    # shellcheck source=../imghelper
+    . "${SCRIPT_DIR}/../imghelper"
+    check_fips_kernel_cmdline "$1"
+  ) 2>&1
+}
+DM='dm-mod.create="root,,,ro,0 8 verity 1 /dev/vda1 /dev/vda2"'
+for cmdline in \
+    "fips=1 root=/dev/dm-0 ${DM} -- systemd.unit=fipscheck.target" \
+    "root=/dev/dm-0 ${DM} fips=1" \
+    "fips=1" \
+    "fips=0 root=/dev/dm-0 fips=1" \
+    'fips="1" root=/dev/dm-0' \
+    '"fips=1" root=/dev/dm-0' \
+    'dm="a -- b" fips=1 -- x' \
+    "fips=1 -- fips=0"
+do
+  if out=$(fips_guard "${cmdline}"); then
+    pass "guard accepts: ${cmdline}"
+  else
+    fail "guard should accept '${cmdline}', got: ${out}"
+  fi
+done
+for cmdline in \
+    "root=/dev/dm-0 ${DM}" \
+    "root=/dev/dm-0 ${DM} -- fips=1" \
+    "fips=0 root=/dev/dm-0" \
+    "xfips=1 fips=10 root=/dev/dm-0" \
+    "fips=1 root=/dev/dm-0 ${DM} fips=0 -- systemd.unit=fipscheck.target" \
+    'root=/dev/dm-0 log_prefix=" fips=1 "' \
+    'dm="a -- fips=1" -- x' \
+    ""
+do
+  if out=$(fips_guard "${cmdline}"); then
+    fail "guard should reject '${cmdline}'"
+  elif [[ "${out}" == *"release-fips"* ]]; then
+    pass "guard rejects: '${cmdline}'"
+  else
+    fail "guard rejected '${cmdline}' without pointing at release-fips: ${out}"
+  fi
+done
+
+echo
+echo "Test 11j: kernel HMAC round trip (generate_hmac / check_hmac)"
+hmac_dir="$(mktemp -d)"
+printf 'fake kernel' >"${hmac_dir}/vmlinuz"
+hmac_check() {
+  (
+    export IMAGE_NAME=x VARIANT=x ARCH=x86_64 VERSION_ID=x BUILD_ID=x
+    # shellcheck source=../imghelper
+    . "${SCRIPT_DIR}/../imghelper"
+    [[ "$1" == "generate" ]] && generate_hmac "${hmac_dir}/vmlinuz"
+    check_hmac "${hmac_dir}/vmlinuz"
+  ) 2>&1
+}
+if out=$(hmac_check generate); then
+  pass "check_hmac accepts a fresh HMAC"
+else
+  fail "check_hmac rejected a fresh HMAC: ${out}"
+fi
+expected_hmac="$(openssl sha512 -hmac FIPS-FTW-RHT2009 -hex "${hmac_dir}/vmlinuz" | awk '{ print $2 }')"
+if [[ "$(cat "${hmac_dir}/.vmlinuz.hmac")" == "${expected_hmac}  vmlinuz" ]]; then
+  pass "HMAC file matches 'openssl sha512 -hmac FIPS-FTW-RHT2009'"
+else
+  fail "unexpected HMAC file: $(cat "${hmac_dir}/.vmlinuz.hmac")"
+fi
+printf 'tampered' >>"${hmac_dir}/vmlinuz"
+if out=$(hmac_check verify); then
+  fail "check_hmac accepted a tampered kernel"
+else
+  pass "check_hmac rejects a tampered kernel"
+fi
+rm -rf "${hmac_dir}"
+
+echo
+echo "Test 11k: bootconfig snippets concatenate line by line (collect_bootconfig_snippets)"
+snippet_dir="$(mktemp -d)"
+printf 'kernel.a = 1' >"${snippet_dir}/10-a.conf"
+printf 'kernel.fips = 1\n' >"${snippet_dir}/20-b.conf"
+printf 'init.systemd.unit = fipscheck.target' >"${snippet_dir}/30-c.conf"
+if out=$(
+  (
+    export IMAGE_NAME=x VARIANT=x ARCH=x86_64 VERSION_ID=x BUILD_ID=x
+    # shellcheck source=../imghelper
+    . "${SCRIPT_DIR}/../imghelper"
+    collect_bootconfig_snippets "${snippet_dir}" "${snippet_dir}.out"
+  ) 2>&1
+); then
+  expected=$'kernel.a = 1\nkernel.fips = 1\ninit.systemd.unit = fipscheck.target\n'
+  if [[ "$(cat "${snippet_dir}.out"; echo x)" == "${expected}x" ]]; then
+    pass "snippets without a final newline stay on their own line"
+  else
+    fail "unexpected collected snippets: $(cat -A "${snippet_dir}.out")"
+  fi
+else
+  fail "collect_bootconfig_snippets failed: ${out}"
+fi
+rm -rf "${snippet_dir}" "${snippet_dir}.out"
 
 echo
 echo "Test 12: reject unknown argument"

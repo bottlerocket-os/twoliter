@@ -216,6 +216,21 @@ fsck.erofs --extract="${ROOT_MOUNT}" "${ROOTFS_IN}"
 touch -r "${ROOTFS_IN}" "${ROOT_MOUNT}"
 rm -f "${ROOTFS_IN}"
 
+# ---------- Check the FIPS kernel copy ----------
+
+# FIPS EIFs carry the embedded kernel and its `.hmac` in ROOT-A. The repack
+# leaves /boot as-is, so both must match the kernel the new EIF embeds.
+ROOTFS_KERNEL_PATH="/boot/vmlinuz"
+FIPS_IMAGE="no"
+if [[ -e "${ROOT_MOUNT}${ROOTFS_KERNEL_PATH}" ]]; then
+  FIPS_IMAGE="yes"
+  if ! cmp "${INPUT_KERNEL}" "${ROOT_MOUNT}${ROOTFS_KERNEL_PATH}"; then
+    echo "eif2eif: input kernel differs from ${ROOTFS_KERNEL_PATH} in ROOT-A" >&2
+    exit 1
+  fi
+  check_hmac "${ROOT_MOUNT}${ROOTFS_KERNEL_PATH}" || exit 1
+fi
+
 # ---------- Replace CA bundle and root.json ----------
 
 install_ca_certs "${ROOT_MOUNT}"
@@ -369,6 +384,11 @@ CMDLINE_SUFFIX="${CMDLINE_SUFFIX#*\"}"
 # expand `generate_verity_root`'s default `PARTUUID=$boot_uuid` placeholder.
 DM_CREATE="dm-mod.create=\"root,,,ro,0 ${VERITY_DATA_SECTORS} verity 1 /dev/vda1 /dev/vda2 4096 4096 ${VERITY_DATA_BLOCKS} 1 sha256 ${VERITY_ROOT_HASH} ${VERITY_SALT} 2 restart_on_corruption ignore_zero_blocks\""
 KERNEL_CMDLINE="${CMDLINE_PREFIX}${DM_CREATE}${CMDLINE_SUFFIX}"
+
+# `fips=1` is carried over from the input command line; confirm it survived.
+if [[ "${FIPS_IMAGE}" == "yes" ]]; then
+  check_fips_kernel_cmdline "${KERNEL_CMDLINE}" || exit 1
+fi
 
 # `eif-builder build` runs `prepare_kernel` on --kernel unconditionally.
 # ${INPUT_KERNEL} here is the already-prepared kernel (rpm2eif emitted the
