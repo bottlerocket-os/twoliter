@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+* Add `pubsys ecr`, which publishes container images from a registry or a local OCI archive to ECR in
+  every configured region
+
 [unreleased]: https://github.com/bottlerocket-os/twoliter/compare/v0.27.0...HEAD
 
 ## [0.27.0] - 2026-11-06

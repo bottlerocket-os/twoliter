@@ -60,6 +60,26 @@ ssm_prefix = "/your/prefix/here"
 # (This is assumed after the "global" aws.role, if that is also specified.)
 role = "arn:aws:iam::012345678901:role/assume-regional"
 
+# Container images published by `pubsys ecr`. Each image is a table keyed by its ECR
+# repository name, and is published to
+# <account>.dkr.ecr.<region>.<suffix>/<repository name>:<tag> in every region above.
+# Each image sets exactly one source: source_uri or source_archive.
+
+# Copy from a registry. The tag is taken from the source_uri.
+[aws.ecr.image.bottlerocket-admin]
+source_uri = "public.ecr.aws/bottlerocket/bottlerocket-admin:v0.20.0"
+
+# Setting a tag overrides the source_uri's tag (and is required for a digest reference).
+[aws.ecr.image.bottlerocket-control]
+source_uri = "public.ecr.aws/bottlerocket/bottlerocket-control@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+tag = "v0.6.1"
+
+# Push from a local OCI archive (used for network-isolated partitions). A tag is required.
+# Relative paths are resolved against the current working directory.
+[aws.ecr.image.bottlerocket-bootstrap]
+source_archive = "build/images/bottlerocket-bootstrap.tar"
+tag = "v0.1.2"
+
 [vmware]
 # A list of datacenter names to which you would like to upload an OVA.  These
 # are "friendly" names, and do not need to be the actual name of the

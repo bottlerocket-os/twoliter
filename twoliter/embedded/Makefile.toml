@@ -69,9 +69,12 @@ REPO_METADATA_EXPIRING_WITHIN = "3 days"
 # When refreshing repositories, you can set REPO_UNSAFE_REFRESH=true to refresh repositories that have expired metadata files.
 
 # You can also set PUBLISH_REGIONS to override the list of regions from
-# Infra.toml for AMI and SSM commands; it's a comma-separated list like
+# Infra.toml for AMI, SSM, and ECR commands; it's a comma-separated list like
 # "us-west-2,us-east-1".
-# You can set NO_PROGRESS=true to not print progress bars during snapshot upload.
+# You can set NO_PROGRESS=true to not print progress bars during snapshot upload
+# or ECR image publishing.
+# You can set PUBLISH_ECR_DRY_RUN=true with the `ecr` task to print what would be
+# published from Infra.toml's [aws.ecr] section without pushing anything.
 # You can use ALLOW_CLOBBER=true with the `ssm` task to make it overwrite existing values.
 # (This is not required with `promote-ssm` because the intent of promotion is overwriting.)
 
@@ -1636,6 +1639,26 @@ pubsys \
    \
    ${SSM_VALIDATION_RESULTS_FILTER:+--write-results-filter "${SSM_VALIDATION_RESULTS_FILTER}"} \
    ${SSM_VALIDATION_RESULTS_PATH:+--write-results-path "${SSM_VALIDATION_RESULTS_PATH}"}
+'''
+]
+
+[tasks.ecr]
+script_runner = "bash"
+script = [
+'''
+set -e
+
+export PATH="${TWOLITER_TOOLS_DIR}:${PATH}"
+
+pubsys \
+   --log-level "${PUBLISH_LOG_LEVEL}" \
+   --infra-config-path "${PUBLISH_INFRA_CONFIG_PATH}" \
+   \
+   ecr \
+   \
+   ${PUBLISH_REGIONS:+--regions "${PUBLISH_REGIONS}"} \
+   ${NO_PROGRESS:+--no-progress} \
+   ${PUBLISH_ECR_DRY_RUN:+--dry-run}
 '''
 ]
 
