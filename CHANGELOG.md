@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+* Add a `bootconfig` command
+
+### Removed
+
+* Remove `ukisys cmdline` and `ukisys merge-bootconfig`, which the `bootconfig` binary now
+  carries
+
 [unreleased]: https://github.com/bottlerocket-os/twoliter/compare/v0.28.0...HEAD
 
 ## [0.28.0] - 2026-12-11

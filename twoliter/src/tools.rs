@@ -42,6 +42,12 @@ pub(crate) async fn install_tools(tools_dir: impl AsRef<Path>) -> Result<()> {
             mtime,
         ),
         write_bin(
+            "bootconfig",
+            twoliter_tool_bootconfig::BOOTCONFIG.reader(),
+            &dir,
+            mtime,
+        ),
+        write_bin(
             "buildsys",
             twoliter_tool_buildsys::BUILDSYS.reader(),
             &dir,
@@ -172,6 +178,7 @@ async fn test_install_tools() {
 
     // Check that binaries were copied.
     assert!(toolsdir.join("advisory-checker").is_file());
+    assert!(toolsdir.join("bootconfig").is_file());
     assert!(toolsdir.join("buildsys").is_file());
     assert!(toolsdir.join("pcrsys").is_file());
     assert!(toolsdir.join("pipesys").is_file());
