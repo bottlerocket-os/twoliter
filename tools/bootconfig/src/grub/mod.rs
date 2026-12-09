@@ -12,12 +12,27 @@ use std::{fmt, iter};
 const KERNEL_PATH: &str = "()/vmlinuz";
 const BOOT_IMAGE: &str = "BOOT_IMAGE=/vmlinuz";
 const PARTUUID_PLACEHOLDER: &str = "PARTUUID=/PARTNROFF=";
+/// The characters that end a statement or a block in a grub.cfg, and so cannot appear in a
+/// command line written onto one.
+const STATEMENT_TERMINATORS: [char; 3] = ['{', '}', ';'];
 
 /// The command line GRUB starts a kernel with, from the booting `linux` directive of a grub.cfg.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrubCmdline(Cmdline);
 
 impl GrubCmdline {
+    /// Compose the command line to write onto a grub.cfg boot line: the `bootconfig` parameters
+    /// ahead of the image's base `kernel_args` and `init_args`, in the order the kernel would add
+    /// them at boot.
+    pub fn compose(bootconfig: &Bootconfig, kernel_args: &str, init_args: &str) -> Result<Self> {
+        let cmdline = bootconfig.0.composed(kernel_args, init_args)?;
+        ensure!(
+            !cmdline.to_string().contains(STATEMENT_TERMINATORS),
+            error::GrubStatementTerminatorSnafu
+        );
+        Ok(Self(cmdline))
+    }
+
     /// Read the command line from grub.cfg, with `boot_partuuid`, the BOOT partition's PARTUUID,
     /// filling in the `PARTUUID=/PARTNROFF=` placeholder.
     pub fn parse(grub_cfg: &[u8], boot_partuuid: &str) -> Result<Self> {

@@ -14,8 +14,7 @@ impl UkiCmdline {
     /// Compose the command line to embed: the `bootconfig` parameters ahead of the image's base
     /// `kernel_args` and `init_args`, as the kernel would add them at boot.
     pub fn compose(bootconfig: &Bootconfig, kernel_args: &str, init_args: &str) -> Result<Self> {
-        let base = Cmdline::parse(&format!("{kernel_args} -- {init_args}"));
-        Self::checked(base.prepend(bootconfig.0.clone()))
+        bootconfig.0.composed(kernel_args, init_args).map(Self)
     }
 
     /// Decode the command line a built UKI carries in its `.cmdline` section.
@@ -39,7 +38,7 @@ impl UkiCmdline {
             cmdline.to_string() == text,
             error::UncollapsedWhitespaceSnafu
         );
-        Self::checked(cmdline)
+        cmdline.checked().map(Self)
     }
 
     /// The kernel's EFI LoadOptions as systemd-stub sets them: UTF-16LE with a terminating NUL.
@@ -49,27 +48,6 @@ impl UkiCmdline {
             .chain([0])
             .flat_map(u16::to_le_bytes)
             .collect()
-    }
-
-    /// Accept a command line that systemd-stub passes on unchanged, that tools collapsing
-    /// whitespace leave unchanged, and that fits the kernel.
-    fn checked(cmdline: Cmdline) -> Result<Self> {
-        let line = cmdline.to_string();
-        ensure!(
-            line.chars()
-                .all(|character| character == ' ' || character.is_ascii_graphic()),
-            error::UnprintableCharacterSnafu
-        );
-        // An unpaired quote keeps the whitespace after it, so it is the cause to report.
-        ensure!(
-            line.matches('"').count().is_multiple_of(2),
-            error::UnpairedQuoteSnafu
-        );
-        ensure!(
-            line.trim() == line && !line.contains("  "),
-            error::UncollapsedWhitespaceSnafu
-        );
-        Ok(Self(cmdline))
     }
 }
 

@@ -1,6 +1,6 @@
 mod common;
 
-use bootconfig::{Bootconfig, Error, GrubCmdline, Result};
+use bootconfig::{Bootconfig, Error, GrubCmdline, Result, UkiCmdline};
 use common::encoded_bootconfig_data;
 use test_case::test_case;
 
@@ -9,6 +9,12 @@ fn predict_cmdline(grub_cfg: &[u8], bootconfig: &str, boot_partuuid: &str) -> Re
     let grub_cmdline = GrubCmdline::parse(grub_cfg, boot_partuuid)?;
     let bootconfig = Bootconfig::decode(&encoded_bootconfig_data(bootconfig))?;
     Ok(grub_cmdline.proc_cmdline(&bootconfig))
+}
+
+/// Compose a GRUB command line from bootconfig text and the image's base arguments.
+fn compose(bootconfig: &str, kernel_args: &str, init_args: &str) -> Result<String> {
+    let bootconfig = Bootconfig::decode(&encoded_bootconfig_data(bootconfig))?;
+    Ok(GrubCmdline::compose(&bootconfig, kernel_args, init_args)?.to_string())
 }
 
 #[test_case(
@@ -118,4 +124,75 @@ fn a_directive_naming_no_kernel_is_rejected() {
         predict_cmdline(b"linux\n", "", "abcd-1234"),
         Err(Error::MissingGrubKernelPath)
     ));
+}
+
+#[test]
+fn a_composed_command_line_carries_the_parameters_in_the_order_the_kernel_adds_them() {
+    assert_eq!(
+        compose(
+            "kernel.fips = 1\ninit.systemd.unit = fipscheck.target\n",
+            r#"console=tty0 root=/dev/dm-0 dm-mod.create="root,,,ro,0 100 verity 1""#,
+            "systemd.log_color=0",
+        )
+        .unwrap(),
+        concat!(
+            r#"fips=1 console=tty0 root=/dev/dm-0 dm-mod.create="root,,,ro,0 100 verity 1" "#,
+            "-- systemd.unit=fipscheck.target systemd.log_color=0",
+        )
+    );
+}
+
+#[test]
+fn a_composed_command_line_keeps_the_boot_partition_variable_grub_expands() {
+    let table = r#"dm-mod.create="root,,,ro,0 100 verity 1 PARTUUID=$boot_uuid/PARTNROFF=1""#;
+    assert_eq!(
+        compose("", &format!("root=/dev/dm-0 {table}"), "").unwrap(),
+        format!("root=/dev/dm-0 {table}")
+    );
+}
+
+#[test]
+fn only_a_parsed_command_line_carries_the_kernel_image_token() {
+    let composed = compose("", "quiet", "").unwrap();
+    assert!(!composed.contains("BOOT_IMAGE"));
+    let parsed = GrubCmdline::parse(b"linux ($root)/vmlinuz quiet", "abcd-1234").unwrap();
+    assert!(parsed.to_string().contains("BOOT_IMAGE=/vmlinuz"));
+}
+
+#[test]
+fn a_composed_command_line_with_an_unpaired_quote_is_rejected() {
+    assert!(matches!(
+        compose("", r#"dm-mod.create="root"#, ""),
+        Err(Error::UnpairedQuote)
+    ));
+}
+
+#[test_case("{" ; "an_opening_brace")]
+#[test_case("}" ; "a_closing_brace")]
+#[test_case("a;b" ; "a_semicolon")]
+fn a_composed_command_line_that_would_end_a_grub_cfg_statement_is_rejected(value: &str) {
+    assert!(matches!(
+        compose(
+            &format!("kernel.table = \"{value}\"\n"),
+            "root=/dev/dm-0",
+            ""
+        ),
+        Err(Error::GrubStatementTerminator)
+    ));
+}
+
+#[test]
+fn both_boot_paths_compose_the_same_sequence_from_the_same_inputs() {
+    let bootconfig = "kernel.fips = 1\ninit.systemd.unit = fipscheck.target\n";
+    let kernel_args = r#"console=tty0 root=/dev/dm-0 dm-mod.create="root,,,ro,0 100 verity 1""#;
+    let init_args = "systemd.log_color=0";
+    let parameters = Bootconfig::decode(&encoded_bootconfig_data(bootconfig)).unwrap();
+    assert_eq!(
+        GrubCmdline::compose(&parameters, kernel_args, init_args)
+            .unwrap()
+            .to_string(),
+        UkiCmdline::compose(&parameters, kernel_args, init_args)
+            .unwrap()
+            .to_string(),
+    );
 }

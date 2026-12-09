@@ -1,3 +1,5 @@
+use crate::error::{self, Result};
+use snafu::ensure;
 use std::fmt;
 
 /// Ends the arguments the kernel parses; the rest go to init.
@@ -58,6 +60,34 @@ impl Cmdline {
         let mut init = prefix.init;
         init.extend(self.init);
         Self::new(kernel, init)
+    }
+
+    /// Compose a command line from the image's base `kernel_args` and `init_args`, with these
+    /// parameters ahead of them, in the order the kernel would add them at boot.
+    pub(crate) fn composed(&self, kernel_args: &str, init_args: &str) -> Result<Self> {
+        let base = Self::parse(&format!("{kernel_args} -- {init_args}"));
+        base.prepend(self.clone()).checked()
+    }
+
+    /// Accept a command line that the boot loader passes on unchanged, that tools collapsing
+    /// whitespace leave unchanged, and that fits the kernel.
+    pub(crate) fn checked(self) -> Result<Self> {
+        let line = self.to_string();
+        ensure!(
+            line.chars()
+                .all(|character| character == ' ' || character.is_ascii_graphic()),
+            error::UnprintableCharacterSnafu
+        );
+        // An unpaired quote keeps the whitespace after it, so it is the cause to report.
+        ensure!(
+            line.matches('"').count().is_multiple_of(2),
+            error::UnpairedQuoteSnafu
+        );
+        ensure!(
+            line.trim() == line && !line.contains("  "),
+            error::UncollapsedWhitespaceSnafu
+        );
+        Ok(self)
     }
 }
 
