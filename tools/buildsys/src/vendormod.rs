@@ -51,14 +51,28 @@ const GO_SCRIPT_TMPL: &str = r#"#!/bin/bash
 set -e
 
 toplevel=$(tar tf "__LOCAL_FILE_NAME__" | head -1)
+topdir="${toplevel%%/*}"
 if [ -z "__MOD_DIR__" ] ; then
     targetdir="${toplevel}"
 else
     targetdir="__MOD_DIR__"
 fi
 
+# Remove everything extracted from the archive, not just the module directory,
+# before extracting and again on exit, even after a failure. Otherwise files
+# that patches created or left behind would break the next run.
+cleanup() {
+    case "${topdir}" in
+        ""|.|..) rm -rf "${targetdir}" ;;
+        *) rm -rf "${topdir}" ;;
+    esac
+}
+cleanup
+trap 'status=$?; cleanup; exit "${status}"' EXIT
+
 tar xf "__LOCAL_FILE_NAME__"
 
+__PATCH_CMDS__
 pushd "${targetdir}"
     # Some upstreams ship a go.work (multi-module workspace); `go mod vendor`
     # refuses to run in workspace mode, so use `go work vendor` when a go.work
@@ -71,7 +85,6 @@ pushd "${targetdir}"
 popd
 
 tar czf "__OUTPUT__" "${targetdir}"/vendor
-rm -rf "${targetdir}"
 touch -r "__LOCAL_FILE_NAME__" "__OUTPUT__"
 "#;
 
@@ -89,21 +102,34 @@ const RUST_SCRIPT_TMPL: &str = r#"#!/bin/bash
 set -e
 
 toplevel=$(tar tf "__LOCAL_FILE_NAME__" | head -1)
+topdir="${toplevel%%/*}"
 if [ -z "__MOD_DIR__" ] ; then
     targetdir="${toplevel}"
 else
     targetdir="__MOD_DIR__"
 fi
 
+# Remove everything extracted from the archive, not just the module directory,
+# before extracting and again on exit, even after a failure. Otherwise files
+# that patches created or left behind would break the next run.
+cleanup() {
+    case "${topdir}" in
+        ""|.|..) rm -rf "${targetdir}" ;;
+        *) rm -rf "${topdir}" ;;
+    esac
+}
+cleanup
+trap 'status=$?; cleanup; exit "${status}"' EXIT
+
 tar xf "__LOCAL_FILE_NAME__"
 
+__PATCH_CMDS__
 pushd "${targetdir}"
     mkdir -p .cargo
     cargo metadata --locked --format-version 1 >/dev/null && cargo vendor --locked > .cargo/config.toml
 popd
 
 tar czf "__OUTPUT__" -C "${targetdir}" vendor .cargo/config.toml
-rm -rf "${targetdir}"
 touch -r "__LOCAL_FILE_NAME__" "__OUTPUT__"
 "#;
 
@@ -159,6 +185,10 @@ impl VendorMod {
             "cargo:rerun-if-changed={}",
             output_path_arg.to_string_lossy()
         );
+        // Re-vendor when a patch changes, even if the spec does not list it.
+        for patch in external_file.bundle_patches.iter().flatten() {
+            println!("cargo:rerun-if-changed={}", patch.display());
+        }
 
         // Create and/or write the temporary script file to the package directory
         // using the script template string and placeholder variables.
@@ -166,7 +196,11 @@ impl VendorMod {
             .script_template
             .replace("__LOCAL_FILE_NAME__", &local_file_name.to_string_lossy())
             .replace("__MOD_DIR__", &mod_dir.to_string_lossy())
-            .replace("__OUTPUT__", &output_path_arg.to_string_lossy());
+            .replace("__OUTPUT__", &output_path_arg.to_string_lossy())
+            .replace(
+                "__PATCH_CMDS__",
+                &patch_commands(package_dir, external_file)?,
+            );
         let script_path = package_dir.join(config.script_name);
 
         // Drop the reference after writing the file to avoid a "text busy" error
@@ -198,6 +232,31 @@ impl VendorMod {
 
         res
     }
+}
+
+/// Renders the shell commands that apply an external file's `bundle-patches` to
+/// the extracted archive, from its top-level directory.
+fn patch_commands(package_dir: &Path, external_file: &manifest::ExternalFile) -> Result<String> {
+    let Some(patches) = external_file.bundle_patches.as_deref() else {
+        return Ok(String::new());
+    };
+
+    let mut commands = String::new();
+    for patch in patches {
+        // The container only has the package directory mounted.
+        let bad_patch = || error::BundlePatchSnafu { path: patch };
+        ensure!(
+            patch.components().count() == 1 && package_dir.join(patch).is_file(),
+            bad_patch()
+        );
+        let name = patch.to_str().with_context(bad_patch)?;
+        commands.push_str(&format!(
+            "patch -d \"${{topdir}}\" -p1 --fuzz=0 --no-backup-if-mismatch -i \"${{PWD}}\"/'{}'\n",
+            name.replace('\'', r"'\''")
+        ));
+    }
+
+    Ok(commands)
 }
 
 fn extract_file_name(url: &str) -> Result<PathBuf> {
@@ -313,6 +372,165 @@ mod test {
             .replace("__MOD_DIR__", "subdir/module")
             .replace("__OUTPUT__", "bundled-source.tar.gz");
         assert!(script.contains("if [ -z \"subdir/module\" ]"));
+    }
+
+    fn external_file(patches: &[&str]) -> manifest::ExternalFile {
+        toml::from_str(&format!(
+            "url = \"https://example.com/proj-1.0.tar.gz\"\nsha512 = \"0\"\nbundle-patches = {patches:?}"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn test_patch_commands_without_patches() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut file = external_file(&[]);
+        file.bundle_patches = None;
+        assert_eq!(patch_commands(dir.path(), &file).unwrap(), "");
+    }
+
+    #[test]
+    fn test_patch_commands_in_order_and_quoted() {
+        let dir = tempfile::TempDir::new().unwrap();
+        for name in ["0001-one.patch", "0002-it's.patch"] {
+            fs::write(dir.path().join(name), "").unwrap();
+        }
+        let file = external_file(&["0001-one.patch", "0002-it's.patch"]);
+        assert_eq!(
+            patch_commands(dir.path(), &file).unwrap(),
+            "patch -d \"${topdir}\" -p1 --fuzz=0 --no-backup-if-mismatch -i \"${PWD}\"/'0001-one.patch'\n\
+             patch -d \"${topdir}\" -p1 --fuzz=0 --no-backup-if-mismatch -i \"${PWD}\"/'0002-it'\\''s.patch'\n"
+        );
+    }
+
+    #[test]
+    fn test_patch_commands_reject_bad_paths() {
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        fs::write(dir.path().join("sub/nested.patch"), "").unwrap();
+        for bad in ["missing.patch", "sub/nested.patch", "../escape.patch"] {
+            assert!(
+                patch_commands(dir.path(), &external_file(&[bad])).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    const GO_STUB: &str =
+        "#!/bin/sh\n[ \"$2\" = vendor ] || exit 0\nmkdir -p vendor && cp go.mod vendor/seen\n";
+    const CARGO_STUB: &str =
+        "#!/bin/sh\n[ \"$1\" = vendor ] || exit 0\nmkdir -p vendor && cp Cargo.lock vendor/seen\n";
+    const FAILING_STUB: &str = "#!/bin/sh\nexit 1\n";
+
+    /// Creates a package directory with an archive holding a nested module, and a
+    /// bundle patch that bumps a dependency in the module's `manifest` and adds a
+    /// file, so that leftovers from an earlier run would make the patch fail.
+    fn vendor_fixture(manifest: &str) -> tempfile::TempDir {
+        let dir = tempfile::TempDir::new().unwrap();
+        let pkg = dir.path();
+        let module = pkg.join("proj-1.0/cmd");
+        fs::create_dir_all(&module).unwrap();
+        fs::write(module.join(manifest), "dep v1\n").unwrap();
+        cmd!("tar", "czf", "proj-1.0.tar.gz", "proj-1.0")
+            .dir(pkg)
+            .run()
+            .unwrap();
+        fs::remove_dir_all(pkg.join("proj-1.0")).unwrap();
+        fs::write(
+            pkg.join("0001-bump.patch"),
+            format!(
+                "--- a/cmd/{manifest}\n+++ b/cmd/{manifest}\n@@ -1 +1 @@\n-dep v1\n+dep v2\n\
+                 --- /dev/null\n+++ b/cmd/added.txt\n@@ -0,0 +1 @@\n+new\n"
+            ),
+        )
+        .unwrap();
+        fs::create_dir(pkg.join("bin")).unwrap();
+        dir
+    }
+
+    /// Runs a real vendoring script in `pkg`, with the vendoring `tool` replaced by
+    /// `stub`. The stubs above copy the manifest they saw into `vendor/seen`.
+    fn run_vendor_script(pkg: &Path, template: &str, tool: &str, stub: &str) -> bool {
+        let bin = pkg.join("bin");
+        fs::write(bin.join(tool), stub).unwrap();
+        fs::set_permissions(bin.join(tool), fs::Permissions::from_mode(0o755)).unwrap();
+        let script = template
+            .replace("__LOCAL_FILE_NAME__", "proj-1.0.tar.gz")
+            .replace("__MOD_DIR__", "proj-1.0/cmd")
+            .replace("__OUTPUT__", "bundled.tar.gz")
+            .replace(
+                "__PATCH_CMDS__",
+                &patch_commands(pkg, &external_file(&["0001-bump.patch"])).unwrap(),
+            );
+        fs::write(pkg.join("script.sh"), script).unwrap();
+        let path = format!("{}:{}", bin.display(), env::var("PATH").unwrap());
+        let ok = cmd!("bash", "script.sh")
+            .dir(pkg)
+            .env("PATH", path)
+            .unchecked()
+            .run()
+            .unwrap()
+            .status
+            .success();
+        assert!(
+            !pkg.join("proj-1.0").exists(),
+            "extracted sources should be removed"
+        );
+        ok
+    }
+
+    /// Returns the manifest the stubbed vendoring tool saw.
+    fn vendored_manifest(pkg: &Path) -> String {
+        let listing = cmd!("tar", "tzf", "bundled.tar.gz")
+            .dir(pkg)
+            .read()
+            .unwrap();
+        let seen = listing
+            .lines()
+            .find(|l| l.ends_with("vendor/seen"))
+            .unwrap();
+        cmd!("tar", "xzOf", "bundled.tar.gz", seen)
+            .dir(pkg)
+            .read()
+            .unwrap()
+    }
+
+    #[test]
+    fn test_go_script_vendors_patched_sources() {
+        let dir = vendor_fixture("go.mod");
+        // A second run must not trip over the first run's patched files.
+        for _ in 0..2 {
+            assert!(run_vendor_script(dir.path(), GO_SCRIPT_TMPL, "go", GO_STUB));
+            assert_eq!(vendored_manifest(dir.path()), "dep v2");
+        }
+    }
+
+    #[test]
+    fn test_rust_script_vendors_patched_sources() {
+        let dir = vendor_fixture("Cargo.lock");
+        for _ in 0..2 {
+            assert!(run_vendor_script(
+                dir.path(),
+                RUST_SCRIPT_TMPL,
+                "cargo",
+                CARGO_STUB
+            ));
+            assert_eq!(vendored_manifest(dir.path()), "dep v2");
+        }
+    }
+
+    #[test]
+    fn test_script_cleans_up_after_failure() {
+        let dir = vendor_fixture("go.mod");
+        assert!(!run_vendor_script(
+            dir.path(),
+            GO_SCRIPT_TMPL,
+            "go",
+            FAILING_STUB
+        ));
+        // A retry starts from a clean tree, so the patch applies again.
+        assert!(run_vendor_script(dir.path(), GO_SCRIPT_TMPL, "go", GO_STUB));
+        assert_eq!(vendored_manifest(dir.path()), "dep v2");
     }
 
     #[test]
