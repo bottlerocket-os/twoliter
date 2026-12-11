@@ -7,13 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+[unreleased]: https://github.com/bottlerocket-os/twoliter/compare/v0.28.0-rc1...HEAD
+
+## [0.28.0-rc1] - 2026-12-11
+
 ### Added
 
+* Add `twoliter verify ami`, which rebuilds an AMI from its source commit with the pinned Twoliter and SDK and
+  compares the resulting images against the AMI's snapshots with the new `reprosys` tool ([#763])
+* Add `twoliter verify kit`, which rebuilds a published kit from its release commit and compares each
+  architecture's image against the published one ([#769])
+* Accept expected reproducibility differences in `reprosys`: kernel module signatures and the kernel's
+  module-signing certificate, and Go build ID action IDs ([#769])
+* Add `twoliter predict-pcrs --ami-id <id> --region <region>`, which predicts the TPM PCR values of a
+  Bottlerocket AMI and prints them as JSON ([#770])
 * Add `bundle-patches` to `external-files`, which applies patches to an upstream archive before its Go or Rust
   dependencies are vendored, so that patches to `go.mod`, `go.sum`, `Cargo.toml`, or `Cargo.lock` are reflected in
-  the vendored archive
+  the vendored archive ([#775])
 
-[unreleased]: https://github.com/bottlerocket-os/twoliter/compare/v0.27.0...HEAD
+### Fixed
+
+* Pass `RUSTFLAGS` through to `cargo clippy` in the SDK container for `check-clippy` ([#768])
+
+### Build
+
+* Bump `actions/setup-go` from 7.0.0 to 7.1.0 ([#772])
+* Bump `rustls` from 0.23.45 to 0.23.46 ([#765])
+
+[#763]: https://github.com/bottlerocket-os/twoliter/pull/763
+[#765]: https://github.com/bottlerocket-os/twoliter/pull/765
+[#768]: https://github.com/bottlerocket-os/twoliter/pull/768
+[#769]: https://github.com/bottlerocket-os/twoliter/pull/769
+[#770]: https://github.com/bottlerocket-os/twoliter/pull/770
+[#772]: https://github.com/bottlerocket-os/twoliter/pull/772
+[#775]: https://github.com/bottlerocket-os/twoliter/pull/775
+
+[0.28.0-rc1]: https://github.com/bottlerocket-os/twoliter/compare/v0.27.0...v0.28.0-rc1
 
 ## [0.27.0] - 2026-11-06
 
