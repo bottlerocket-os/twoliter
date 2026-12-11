@@ -5178,7 +5178,7 @@ dependencies = [
 
 [[package]]
 name = "twoliter"
-version = "0.28.0-rc1"
+version = "0.28.0"
 dependencies = [
  "anyhow",
  "async-recursion",
