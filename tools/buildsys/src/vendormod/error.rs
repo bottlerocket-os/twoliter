@@ -17,6 +17,12 @@ pub(crate) enum Error {
     #[snafu(display("Input file {} must be a file", path.display()))]
     InputFileBad { path: PathBuf },
 
+    #[snafu(display(
+        "Bundle patch '{}' must be a file in the package directory",
+        path.display()
+    ))]
+    BundlePatch { path: PathBuf },
+
     #[snafu(display("Bad file url '{}': {}", url, source))]
     InputUrl {
         url: String,

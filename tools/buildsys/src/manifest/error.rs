@@ -30,6 +30,13 @@ pub(super) enum Error {
         source: toml::de::Error,
     },
 
+    #[snafu(display(
+        "Manifest '{}' sets bundle-patches for external file '{url}' without bundle-modules; \
+         bundle patches are only applied when an archive is vendored",
+        path.display()
+    ))]
+    BundlePatchesWithoutModules { path: PathBuf, url: String },
+
     #[snafu(display("Failed to read external kit metadata file '{}': {}", path.display(), source))]
     ExternalKitMetadataFileRead { path: PathBuf, source: io::Error },
 

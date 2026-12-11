@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+* Add `bundle-patches` to `external-files`, which applies patches to an upstream archive before its Go or Rust
+  dependencies are vendored, so that patches to `go.mod`, `go.sum`, `Cargo.toml`, or `Cargo.lock` are reflected in
+  the vendored archive
+
 [unreleased]: https://github.com/bottlerocket-os/twoliter/compare/v0.27.0...HEAD
 
 ## [0.27.0] - 2026-11-06

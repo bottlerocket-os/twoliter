@@ -61,6 +61,15 @@ of some upstream archive is "my-package.tar.gz", the output archive would be
 named `bundled-my-package.tar.gz`. This output path may then be referenced
 within an RPM spec or when creating a package in order to access the vendored
 upstream dependencies during build time.
+
+`bundle-patches` is an optional list of patch files, relative to the package
+directory, to apply to the extracted archive before its dependencies are
+vendored. It requires `bundle-modules`. Each patch is applied in order with
+`patch -p1` from the archive's top-level directory, even if `bundle-root-path`
+points at a nested module. Use this when a patch changes `go.mod`, `go.sum`,
+`Cargo.toml`, or `Cargo.lock`, so that the vendored dependencies match the
+patched sources. The patches must also be applied in the spec's `%prep` as
+usual; `bundle-patches` only affects the vendored archive.
 ```ignore
 [[package.metadata.build-package.external-files]]
 path = "foo"
@@ -69,6 +78,7 @@ sha512 = "abcdef"
 bundle-modules = [ "go" ]
 bundle-root-path = "path/to/module"
 bundle-output-path = "path/to/output.tar.gz"
+bundle-patches = [ "0001-bump-dependency.patch" ]
 ```
 
 `package-name` lets you override the package name in Cargo.toml; this is useful
@@ -569,6 +579,7 @@ impl ManifestInfo {
             fs::read_to_string(path).context(error::ManifestFileReadSnafu { path })?;
         let manifest_info: ManifestInfo =
             toml::from_str(&manifest_data).context(error::ManifestFileLoadSnafu { path })?;
+        validate_external_files(path, manifest_info.external_files())?;
         Ok(manifest_info)
     }
 
@@ -806,6 +817,21 @@ impl ManifestInfo {
             })
             .unwrap_or_default()
     }
+}
+
+/// Rejects `bundle-patches` on an external file that is not vendored, since the
+/// patches would otherwise be silently ignored.
+fn validate_external_files(path: &Path, files: Option<&Vec<ExternalFile>>) -> Result<()> {
+    for file in files.into_iter().flatten() {
+        ensure!(
+            file.bundle_patches.is_none() || file.bundle_modules.is_some(),
+            error::BundlePatchesWithoutModulesSnafu {
+                path,
+                url: &file.url,
+            }
+        );
+    }
+    Ok(())
 }
 
 /// Syntactic validation of the `[package.metadata.build-variant.guest-images]` map for the
@@ -1669,6 +1695,7 @@ pub struct ExternalFile {
     pub bundle_modules: Option<Vec<BundleModule>>,
     pub bundle_root_path: Option<PathBuf>,
     pub bundle_output_path: Option<PathBuf>,
+    pub bundle_patches: Option<Vec<PathBuf>>,
 }
 
 // =^..^= =^..^= =^..^= =^..^= =^..^= =^..^= =^..^= =^..^= =^..^= =^..^= =^..^= =^..^= =^..^= =^..^=
@@ -2642,6 +2669,26 @@ version = "0.1.0"
 "#;
         let info: ManifestInfo = toml::from_str(toml).unwrap();
         assert_eq!(info.build_type().unwrap(), BuildType::Package);
+    }
+
+    #[test]
+    fn test_validate_external_files_bundle_patches_need_bundle_modules() {
+        let file = |extra: &str| -> ExternalFile {
+            toml::from_str(&format!(
+                "url = \"https://example.com/a.tar.gz\"\nsha512 = \"0\"\n{extra}"
+            ))
+            .unwrap()
+        };
+        let path = Path::new("Cargo.toml");
+        let ok = [
+            file(""),
+            file("bundle-modules = [\"go\"]"),
+            file("bundle-modules = [\"go\"]\nbundle-patches = [\"0001.patch\"]"),
+        ];
+        assert!(validate_external_files(path, Some(&ok.to_vec())).is_ok());
+        let bad = vec![file("bundle-patches = [\"0001.patch\"]")];
+        assert!(validate_external_files(path, Some(&bad)).is_err());
+        assert!(validate_external_files(path, None).is_ok());
     }
 
     /// Helper: build a `BTreeMap` for `validate_guest_image_entries` from a slice of pairs.
