@@ -7,9 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-[unreleased]: https://github.com/bottlerocket-os/twoliter/compare/v0.28.0-rc1...HEAD
+[unreleased]: https://github.com/bottlerocket-os/twoliter/compare/v0.28.0...HEAD
 
-## [0.28.0-rc1] - 2026-12-11
+## [0.28.0] - 2026-12-11
 
 ### Added
 
@@ -42,7 +42,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 [#772]: https://github.com/bottlerocket-os/twoliter/pull/772
 [#775]: https://github.com/bottlerocket-os/twoliter/pull/775
 
-[0.28.0-rc1]: https://github.com/bottlerocket-os/twoliter/compare/v0.27.0...v0.28.0-rc1
+[0.28.0]: https://github.com/bottlerocket-os/twoliter/compare/v0.27.0...v0.28.0
 
 ## [0.27.0] - 2026-11-06
 
