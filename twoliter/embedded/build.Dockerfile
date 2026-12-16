@@ -419,6 +419,9 @@ ARG IN_PLACE_UPDATES
 ARG ENCRYPTED_STORAGE
 ARG EPHEMERAL_ENCRYPTION_KEYS
 ARG STANDALONE_IMAGE
+# Redeclared because ARGs are per-stage. Only rpm2eif reads it; rpm2img gets
+# FIPS from the packages and bootconfig snippets.
+ARG FIPS
 ARG PROJECT_VENDOR
 ARG TWOLITER_VERSION
 ARG GUEST_IMAGES
@@ -491,6 +494,7 @@ RUN --mount=target=/host \
         ${ENCRYPTED_STORAGE:+--with-encrypted-storage=yes} \
         ${EPHEMERAL_ENCRYPTION_KEYS:+--with-ephemeral-encryption-keys=yes} \
         ${EIF_KERNEL_FORMAT:+--eif-kernel-format=${EIF_KERNEL_FORMAT}} \
+        ${FIPS:+--with-fips=yes} \
         --with-standalone-image="${STANDALONE_IMAGE:-no}" ; \
     else \
       /host/build/tools/rpm2img \

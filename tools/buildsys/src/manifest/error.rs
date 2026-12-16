@@ -121,4 +121,11 @@ pub(super) enum Error {
          the host variant to a disk-image format."
     ))]
     GuestImagesUnsupportedImageFormat { name: String },
+
+    #[snafu(display(
+        "Variant '{name}' enables the `fips` image feature but its guest variant '{guest}' does \
+         not. Enable `fips = true` in the image-features of '{guest}', or embed a FIPS variant \
+         of the guest."
+    ))]
+    GuestImagesFipsMismatch { name: String, guest: String },
 }

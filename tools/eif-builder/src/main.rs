@@ -119,6 +119,26 @@ enum Command {
     /// via `jq .metadata.BuildMetadata.KernelVersion`. Used by `eif2eif`
     /// to carry `KernelVersion`/`BuildToolVersion` forward across a repack.
     Describe(DescribeArgs),
+
+    /// Write the kernel bytes an EIF built from `--kernel` would embed,
+    /// without building the EIF. FIPS builds install them in the dm-verity
+    /// rootfs, which must exist before the EIF that carries its root hash.
+    PrepareKernel(PrepareKernelArgs),
+}
+
+#[derive(clap::Args)]
+struct PrepareKernelArgs {
+    /// Path to the kernel image, as passed to an EIF build.
+    #[arg(long)]
+    kernel: PathBuf,
+
+    /// Target architecture of the kernel image (x86_64|amd64 or aarch64|arm64).
+    #[arg(long)]
+    arch: TargetArch,
+
+    /// Path to write the prepared kernel bytes to.
+    #[arg(long)]
+    output: PathBuf,
 }
 
 #[derive(clap::Args)]
@@ -172,9 +192,9 @@ fn parse_hex_u16(s: &str) -> Result<u16, String> {
     u16::from_str_radix(s, 16).map_err(|e| e.to_string())
 }
 
-/// Re-read the input kernel, run `prepare_kernel`, and write the flat bytes
-/// out. Used only for the `--out-prepared-kernel` dev-only knob; see the
-/// clap arg doc for rationale.
+/// Write the `prepare_kernel` output for `kernel_path` to `out_path`.
+/// Shared by `--out-prepared-kernel` and `prepare-kernel` so both emit the
+/// same bytes.
 fn write_prepared_kernel(
     kernel_path: &Path,
     out_path: &Path,
@@ -194,6 +214,11 @@ async fn main() -> Result<(), EifError> {
     match args.command {
         Some(Command::Resign(r)) => return run_resign(r).await,
         Some(Command::Describe(d)) => return run_describe(d),
+        Some(Command::PrepareKernel(p)) => {
+            write_prepared_kernel(&p.kernel, &p.output, p.arch)?;
+            println!("Wrote prepared kernel to {}", p.output.display());
+            return Ok(());
+        }
         None => {}
     }
 
@@ -338,6 +363,51 @@ mod tests {
         assert_eq!(parse_hex_u16("0X0240").unwrap(), 0x0240);
         assert_eq!(parse_hex_u16("FFFF").unwrap(), 0xFFFF);
         assert_eq!(parse_hex_u16("0").unwrap(), 0);
+    }
+
+    #[test]
+    fn prepare_kernel_subcommand_parses() {
+        let args = Args::try_parse_from([
+            "eif-builder",
+            "prepare-kernel",
+            "--kernel",
+            "/k",
+            "--arch",
+            "aarch64",
+            "--output",
+            "/o",
+        ])
+        .unwrap();
+        match args.command {
+            Some(Command::PrepareKernel(p)) => {
+                assert_eq!(p.kernel, PathBuf::from("/k"));
+                assert_eq!(p.output, PathBuf::from("/o"));
+                assert!(matches!(p.arch, TargetArch::Aarch64));
+            }
+            _ => panic!("expected prepare-kernel subcommand"),
+        }
+    }
+
+    #[test]
+    fn prepare_kernel_matches_eif_kernel_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let kernel = dir.path().join("vmlinuz");
+        let out = dir.path().join("prepared");
+        let bytes = b"MZ fake x86_64 bzImage bytes".to_vec();
+        std::fs::write(&kernel, &bytes).unwrap();
+        write_prepared_kernel(&kernel, &out, TargetArch::X86_64).unwrap();
+        let expected = prepare_kernel(bytes, TargetArch::X86_64).unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), expected);
+    }
+
+    #[test]
+    fn prepare_kernel_rejects_non_image_on_aarch64() {
+        let dir = tempfile::tempdir().unwrap();
+        let kernel = dir.path().join("vmlinuz");
+        let out = dir.path().join("prepared");
+        std::fs::write(&kernel, b"not a kernel").unwrap();
+        assert!(write_prepared_kernel(&kernel, &out, TargetArch::Aarch64).is_err());
+        assert!(!out.exists());
     }
 
     #[test]

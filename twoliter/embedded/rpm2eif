@@ -52,6 +52,9 @@ Optional:
                                           values: 'bzimage' (default) or
                                           'vmlinux' (uncompressed ELF).
                                           Ignored on aarch64.
+    --with-fips=yes                       FIPS build: ship the prepared kernel and
+                                          its .hmac in ROOT-A and require 'fips=1'
+                                          on the kernel command line.
 
 The rejected flags are accepted by the argument parser (so the Dockerfile can
 pass the same flag set to rpm2eif and rpm2img) and then validated against a
@@ -82,6 +85,7 @@ STANDALONE_IMAGE="yes"
 # nor the `EIF_KERNEL_FORMAT` env var (set by buildsys from the variant's
 # `[package.metadata.build-variant] eif-kernel-format`) is provided.
 EIF_KERNEL_FORMAT="${EIF_KERNEL_FORMAT:-bzimage}"
+WITH_FIPS="no"
 
 for arg in "$@"; do
     case "${arg}" in
@@ -98,6 +102,7 @@ for arg in "$@"; do
         --with-ephemeral-encryption-keys=*) EPHEMERAL_ENCRYPTION_KEYS="${arg#*=}" ;;
         --with-standalone-image=*) STANDALONE_IMAGE="${arg#*=}" ;;
         --eif-kernel-format=*) EIF_KERNEL_FORMAT="${arg#*=}" ;;
+        --with-fips=*) WITH_FIPS="${arg#*=}" ;;
         *) echo "Unknown argument: ${arg}"; usage ;;
     esac
 done
@@ -169,6 +174,14 @@ case "${EIF_KERNEL_FORMAT}" in
         ;;
 esac
 
+case "${WITH_FIPS}" in
+    yes|no) ;;
+    *)
+        echo "ERROR: --with-fips='${WITH_FIPS}' is not one of {yes, no}" >&2
+        exit 1
+        ;;
+esac
+
 # Required environment variables (provided by buildsys / the Dockerfile).
 : "${VERSION_ID:?VERSION_ID must be set}"
 : "${BUILD_ID:?BUILD_ID must be set}"
@@ -187,7 +200,7 @@ INSTALL_ROOT="$(mktemp -d)"
 cleanup() {
     local f
     for f in "${INSTALL_ROOT:-}" "${KERNEL_LOCAL:-}" "${EXTRACTED_KERNEL:-}" \
-             "${PREPARED_KERNEL_TMP:-}" \
+             "${PREPARED_KERNEL_TMP:-}" "${BOOTCONFIG_DIR:-}" \
              "${ROOTFS_TMP:-}" "${VERITY_TMP:-}" "${DISK_TMP:-}" \
              "${EIF_TMP:-}" "${SBOM_MOUNT:-}" "${RPM_SBOM_DIR:-}"; do
         [[ -n "${f}" && -e "${f}" ]] && rm -rf "${f}"
@@ -415,6 +428,15 @@ ENCRYPTED_STORAGE=false
 STANDALONE_IMAGE=true
 EOF
 
+echo "=== Writing image-format.env ==="
+# Match rpm2img's non-UKI output so core kit consumers (prairiedog reads
+# `UKI_IMAGE`) treat an EIF as non-UKI; `IMAGE_FORMAT=eif` tells it apart
+# from GRUB images.
+cat >"${IMAGE_FEATURES_ENV_DIR}/image-format.env" <<'EOF'
+IMAGE_FORMAT=eif
+UKI_IMAGE=false
+EOF
+
 echo "=== Embedding os-release ==="
 # Mirrors the os-release append in rpm2img. INSTALL_ROOT here is the merged
 # sysroot, so no ${ARCH}-bottlerocket-linux-gnu/sys-root prefix is needed.
@@ -436,9 +458,47 @@ EOF
 echo "=== Installing CA certificates ==="
 install_ca_certs "${INSTALL_ROOT}"
 
+echo "=== Collecting bootconfig snippets ==="
+# EIF has no bootconfig initrd, so the /boot/boot-config.d snippets are
+# flattened into the command line as rpm2img does for UKIs: `kernel.*` before
+# the kernel arguments, `init.*` after `--`. Encode now, before /boot is
+# removed; the command line is composed once the verity parameters are known.
+#
+# On FIPS builds this boots `fipscheck.target`, so the core kit's fipscheck
+# chain must not need `prepare-boot.service` or a BOTTLEROCKET_BOOT
+# partition, and must verify /boot/vmlinuz in the verity root.
+BOOTCONFIG_DIR="$(mktemp -d)"
+BOOTCONFIG_INPUT="${BOOTCONFIG_DIR}/bootconfig.in"
+BOOTCONFIG_DATA=""
+if [[ -d "${INSTALL_ROOT}/boot/boot-config.d" ]]; then
+    collect_bootconfig_snippets "${INSTALL_ROOT}/boot/boot-config.d" "${BOOTCONFIG_INPUT}" || exit 1
+    if [[ -s "${BOOTCONFIG_INPUT}" ]]; then
+        # Keep only the last assignment of a repeated key, which `bootconfig -a` rejects.
+        "${0%/*}/ukisys" merge-bootconfig --input "${BOOTCONFIG_INPUT}" --output "${BOOTCONFIG_INPUT}"
+        BOOTCONFIG_DATA="${BOOTCONFIG_DIR}/bootconfig.data"
+        touch "${BOOTCONFIG_DATA}"
+        bootconfig -a "${BOOTCONFIG_INPUT}" "${BOOTCONFIG_DATA}"
+    fi
+fi
+
 echo "=== Creating rootfs.erofs ==="
-# Remove only the top-level /boot from rootfs (kernel is shipped separately).
+# The kernel ships in the EIF, not the rootfs.
 [[ -d "${INSTALL_ROOT}/boot" ]] && rm -rf "${INSTALL_ROOT}/boot"
+
+# The guest can't read the EIF kernel section, so FIPS builds install the
+# embedded kernel bytes and their `.hmac` in ROOT-A for its integrity check.
+# Bottlerocket's `check-kernel-integrity` expects this path.
+ROOTFS_KERNEL_PATH="/boot/vmlinuz"
+if [[ "${WITH_FIPS}" == "yes" ]]; then
+    echo "Installing prepared kernel and HMAC at ${ROOTFS_KERNEL_PATH} (FIPS)"
+    mkdir -p "${INSTALL_ROOT}${ROOTFS_KERNEL_PATH%/*}"
+    /host/build/tools/eif-builder prepare-kernel \
+        --kernel "${KERNEL_LOCAL}" \
+        --arch "${ARCH}" \
+        --output "${INSTALL_ROOT}${ROOTFS_KERNEL_PATH}"
+    chmod 0644 "${INSTALL_ROOT}${ROOTFS_KERNEL_PATH}"
+    generate_hmac "${INSTALL_ROOT}${ROOTFS_KERNEL_PATH}"
+fi
 ROOTFS_TMP="$(mktemp)"
 SELINUX_FILE_CONTEXTS="${INSTALL_ROOT}/etc/selinux/fortified/contexts/files/file_contexts"
 mkfs_root_erofs "${INSTALL_ROOT}" "${ROOTFS_TMP}" "${SELINUX_FILE_CONTEXTS}"
@@ -552,6 +612,21 @@ echo "=== Building EIF with dm-verity cmdline ==="
 DM_CREATE="dm-mod.create=\"root,,,ro,0 ${VERITY_DATA_SECTORS} verity 1 /dev/vda1 /dev/vda2 4096 4096 ${VERITY_DATA_BLOCKS} 1 sha256 ${VERITY_ROOT_HASH} ${VERITY_SALT} 2 restart_on_corruption ignore_zero_blocks\""
 KERNEL_CMDLINE="root=/dev/dm-0 ro rootwait console=ttyS0 initcall_blacklist=i8042_init ${DM_CREATE}${KERNEL_PARAMETERS:+ ${KERNEL_PARAMETERS}}"
 
+# Apply bootconfig parameters as the kernel would at boot. Skipped without
+# snippets so EIFs that ship none keep their PCRs.
+if [[ -n "${BOOTCONFIG_DATA}" ]]; then
+    "${0%/*}/ukisys" cmdline --bootconfig "${BOOTCONFIG_DATA}" \
+        --kernel-args "${KERNEL_CMDLINE}" \
+        --init-args "" \
+        --output "${BOOTCONFIG_DIR}/cmdline"
+    KERNEL_CMDLINE="$(<"${BOOTCONFIG_DIR}/cmdline")"
+fi
+echo "Kernel cmdline: ${KERNEL_CMDLINE}"
+
+if [[ "${WITH_FIPS}" == "yes" ]]; then
+    check_fips_kernel_cmdline "${KERNEL_CMDLINE}" || exit 1
+fi
+
 EIF_TMP="$(mktemp)"
 # Ask eif-builder to also emit the *prepared* kernel bytes (post-zboot-unwrap
 # on arm64; pass-through vmlinux on x86_64) so the published ${prefix}-kernel
@@ -610,6 +685,16 @@ fi
     --out-prepared-kernel "${PREPARED_KERNEL_TMP}" \
     "${pcie_flags_args[@]}" \
     "${sign_args[@]}"
+
+# The guest's HMAC check verifies the ROOT-A kernel, so it must be the kernel
+# the EIF boots.
+if [[ "${WITH_FIPS}" == "yes" ]]; then
+    if ! cmp "${PREPARED_KERNEL_TMP}" "${INSTALL_ROOT}${ROOTFS_KERNEL_PATH}"; then
+        echo "ERROR: EIF kernel differs from ${ROOTFS_KERNEL_PATH} in ROOT-A" >&2
+        exit 1
+    fi
+    check_hmac "${INSTALL_ROOT}${ROOTFS_KERNEL_PATH}" || exit 1
+fi
 
 echo "=== Generating SBOMs ==="
 # Mirror rpm2img: generate SBOMs over the variant RPMs and merge with the

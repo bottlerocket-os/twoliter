@@ -956,6 +956,110 @@ generate_hmac() {
       >"${target%/*}/.${target##*/}.hmac"
 }
 
+# check_hmac <target>
+#
+# Fail unless the `.hmac` file `generate_hmac` writes next to <target> exists
+# and matches <target>'s current contents.
+check_hmac() {
+  local target hmac_file expected actual
+  target="${1:?}"
+  hmac_file="${target%/*}/.${target##*/}.hmac"
+  if [[ ! -f "${hmac_file}" ]]; then
+    echo "ERROR: missing HMAC file ${hmac_file}" >&2
+    return 1
+  fi
+  expected="$(awk '{ print $1; exit }' "${hmac_file}")"
+  actual="$(openssl sha512 -hmac FIPS-FTW-RHT2009 -hex "${target}" | awk '{ print $2 }')"
+  if [[ -z "${expected}" || "${expected}" != "${actual}" ]]; then
+    echo "ERROR: HMAC mismatch for ${target}" >&2
+    return 1
+  fi
+}
+
+# collect_bootconfig_snippets <dir> <out>
+#
+# Validate that each bootconfig snippet in <dir> is single-line
+# `key = value`, and concatenate them into <out> in file name order so later
+# assignments win. Callers merge or sort the result.
+collect_bootconfig_snippets() {
+  local dir out
+  dir="${1:?}"
+  out="${2:?}"
+
+  if grep -E '^\s*[^#].*([:+]=|[{]|[,]\s*$)' "${dir}"/* 2>/dev/null; then
+    echo "ERROR: bootconfig snippets must be single-line 'key = value' format" >&2
+    echo "Unsupported: braces, multi-line arrays, := and += operators" >&2
+    return 1
+  fi
+
+  # `awk 1` newline-terminates each snippet so adjacent snippets never join.
+  find "${dir}" -mindepth 1 -maxdepth 1 -type f -print0 |
+    sort -z | xargs -0 awk 1 >"${out}"
+}
+
+# check_fips_kernel_cmdline <cmdline>
+#
+# Fail unless <cmdline> boots the kernel in FIPS mode: the last `fips=`
+# before the first `--` must be `1`, since each `fips=` overrides the last.
+# Arguments split as the kernel's `next_arg()` splits them (see
+# tools/bootconfig/src/cmdline.rs): at whitespace outside double quotes.
+check_fips_kernel_cmdline() {
+  local cmdline arg char param value fips_value="" quoted unquote
+  local -i i in_quote=0
+  local -a args=()
+  cmdline="${1?}"
+
+  arg=""
+  for ((i = 0; i < ${#cmdline}; i++)); do
+    char="${cmdline:i:1}"
+    if [[ "${char}" == [[:space:]] ]] && ((!in_quote)); then
+      [[ -n "${arg}" ]] && args+=("${arg}")
+      arg=""
+      continue
+    fi
+    [[ "${char}" == '"' ]] && in_quote=$((!in_quote))
+    arg+="${char}"
+  done
+  [[ -n "${arg}" ]] && args+=("${arg}")
+
+  for arg in "${args[@]}"; do
+    # Strip quotes as `next_arg()` does: a leading quote on the argument, a
+    # leading quote on the value, and then one trailing quote.
+    quoted="no"
+    if [[ "${arg}" == '"'* ]]; then
+      arg="${arg#\"}"
+      quoted="yes"
+    fi
+    if [[ "${arg}" != *=* ]]; then
+      [[ "${quoted}" == "yes" ]] && arg="${arg%\"}"
+      [[ "${arg}" == "--" ]] && break
+      continue
+    fi
+    param="${arg%%=*}"
+    value="${arg#*=}"
+    unquote="${quoted}"
+    if [[ "${value}" == '"'* ]]; then
+      value="${value#\"}"
+      unquote="yes"
+    fi
+    [[ "${unquote}" == "yes" ]] && value="${value%\"}"
+    [[ "${param}" == "fips" ]] && fips_value="${value}"
+  done
+
+  if [[ "${fips_value}" != "1" ]]; then
+    if [[ -z "${fips_value}" ]]; then
+      echo "ERROR: FIPS build, but the kernel command line has no 'fips=1' argument:" >&2
+    else
+      echo "ERROR: FIPS build, but the kernel command line's last 'fips=' is 'fips=${fips_value}', not 'fips=1':" >&2
+    fi
+    echo "  ${cmdline}" >&2
+    echo "The core kit's 'release-fips' package must install a bootconfig snippet in" >&2
+    echo "/boot/boot-config.d setting 'kernel.fips = 1', and no later argument (e.g. in" >&2
+    echo "'kernel-parameters') may override it." >&2
+    return 1
+  fi
+}
+
 sign_grubcfg() {
   local grub_cfg grub_cfg_sig
   grub_cfg="${1:?}"
