@@ -52,14 +52,17 @@ pub enum Error {
         actual: String,
     },
 
-    #[snafu(display("UKI command line must be printable ASCII"))]
+    #[snafu(display("Command line must be printable ASCII"))]
     UnprintableCharacter,
 
-    #[snafu(display("UKI command line must separate its arguments with single spaces"))]
+    #[snafu(display("Command line must separate its arguments with single spaces"))]
     UncollapsedWhitespace,
 
-    #[snafu(display("UKI command line has an unpaired quote"))]
+    #[snafu(display("Command line has an unpaired quote"))]
     UnpairedQuote,
+
+    #[snafu(display("GRUB command line must not contain '{{', '}}' or ';'"))]
+    GrubStatementTerminator,
 
     #[snafu(display("UKI command line has data after its terminating NUL"))]
     DataAfterNul,

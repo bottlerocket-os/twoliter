@@ -654,7 +654,7 @@ if [[ -d "${BOOT_MOUNT}/boot-config.d" ]]; then
 
   if [[ "${UKI_IMAGE}" == "yes" ]]; then
     # Keep only the last assignment of a repeated key, which `bootconfig -a` rejects.
-    "${0%/*}/ukisys" merge-bootconfig --input "${BOOTCONFIG_INPUT}" --output "${BOOTCONFIG_INPUT}"
+    "${0%/*}/bootconfig" merge-bootconfig --input "${BOOTCONFIG_INPUT}" --output "${BOOTCONFIG_INPUT}"
   else
     # Without merging, keep the sorted line order GRUB images have always had.
     sort -o "${BOOTCONFIG_INPUT}" "${BOOTCONFIG_INPUT}"
@@ -669,7 +669,8 @@ fi
 
 # Assemble UKI with ukify if UKI_IMAGE mode
 if [[ "${UKI_IMAGE}" == "yes" ]]; then
-  # Encode the bootconfig the UKI command line is built from.
+  # Encode the bootconfig the UKI command line is built from. A bare `bootconfig` is the kernel's
+  # own utility from the SDK image; the tool this script ships is reached by path instead.
   BOOTCONFIG_DATA="${BOOTCONFIG_DIR}/bootconfig.data"
   touch "${BOOTCONFIG_DATA}"
   bootconfig -a "${BOOTCONFIG_INPUT}" "${BOOTCONFIG_DATA}"
@@ -691,7 +692,7 @@ if [[ "${UKI_IMAGE}" == "yes" ]]; then
   fi
 
   uki_cmdline_file="${BOOTCONFIG_DIR}/cmdline"
-  "${0%/*}/ukisys" cmdline --bootconfig "${BOOTCONFIG_DATA}" \
+  "${0%/*}/bootconfig" cmdline --boot-path uki --bootconfig "${BOOTCONFIG_DATA}" \
     --kernel-args "${KERNEL_PARAMETERS} ${BASE_KERNEL_ARGS} dm-mod.create=\"${DM_VERITY_ROOT[*]}\"" \
     --init-args "${BASE_INIT_ARGS}" \
     --output "${uki_cmdline_file}"

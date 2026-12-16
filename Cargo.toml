@@ -29,6 +29,7 @@ members = [
 
     "twoliter",
     "twoliter/src/tool-crates/advisory-checker",
+    "twoliter/src/tool-crates/bootconfig",
     "twoliter/src/tool-crates/buildsys",
     "twoliter/src/tool-crates/embedded-bundle",
     "twoliter/src/tool-crates/pcrsys",
@@ -62,7 +63,7 @@ targets = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"]
 [workspace.dependencies]
 advisory-checker = { version = "0.1", path = "tools/advisory-checker", artifact = [ "bin:advisory-checker" ] }
 amispec = { version = "0.1", path = "tools/amispec" }
-bootconfig = { version = "0.1", path = "tools/bootconfig" }
+bootconfig = { version = "0.1", path = "tools/bootconfig", lib = true, artifact = [ "bin:bootconfig" ] }
 bottlerocket-variant = { version = "0.1", path = "tools/bottlerocket-variant" }
 buildsys = { version = "0.1", path = "tools/buildsys", lib = true, artifact = [ "bin:buildsys" ] }
 buildsys-config = { version = "0.1", path = "tools/buildsys-config" }
@@ -86,6 +87,7 @@ serde-templated-derive = { version = "0.1", path = "tools/serde-templated-derive
 
 twoliter = { version = "0.28.0", path = "twoliter", artifact = [ "bin:twoliter" ] }
 twoliter-tool-advisory-checker = { version = "0.1", path = "twoliter/src/tool-crates/advisory-checker" }
+twoliter-tool-bootconfig = { version = "0.1", path = "twoliter/src/tool-crates/bootconfig" }
 twoliter-tool-buildsys = { version = "0.1", path = "twoliter/src/tool-crates/buildsys" }
 twoliter-tool-eif-builder = { version = "0.1", path = "twoliter/src/tool-crates/eif-builder" }
 twoliter-tool-embedded-bundle = { version = "0.1", path = "twoliter/src/tool-crates/embedded-bundle" }
