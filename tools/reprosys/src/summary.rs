@@ -88,8 +88,9 @@ pub fn summary(report: &Report, info: &AmiInfo, verbose: bool) -> String {
     } else {
         out.push(wrap(
             "FAIL fails verification. note marks differences that per-build signing keys, \
-             random salts or the SBOMs, which sbomtool does not reproduce, explain; they do not \
-             fail verification. The report explains each check, and --verbose shows more detail.",
+             random salts, the SBOMs, which sbomtool does not reproduce, or the placeholder TUF \
+             root role explain; they do not fail verification. The report explains each check, \
+             and --verbose shows more detail.",
             0,
         ));
     }

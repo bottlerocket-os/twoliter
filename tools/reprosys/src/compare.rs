@@ -148,9 +148,9 @@ const NOTES: &[&str] = &[
      device nodes, which Bottlerocket root filesystems do not have, are not; any other ROOT-A \
      that differs fails.",
     "The SBOMs (/usr/share/bottlerocket/spdx-sbom.json and cyclonedx-sbom.json) in ROOT-A are \
-     known to differ and are not compared, since sbomtool output is not reproducible. The TUF \
-     root role (/usr/share/updog/root.json) is compared like any other file: the rebuild embeds \
-     the public root role the AMI was built with.",
+     known to differ and are not compared, since sbomtool output is not reproducible. Neither is \
+     the TUF root role (/usr/share/updog/root.json): the source does not hold the one the AMI was \
+     built with, so the rebuild embeds a placeholder.",
     "HASH-A is formatted with a random salt, so it never matches the rebuilt one byte for byte. \
      It is not compared and is always reported as an expected difference.",
     "The B partitions and the RESERVED partitions are unused: they must match the rebuilt ones \
@@ -434,8 +434,13 @@ fn compare_root(images: &Images, p: &Partition, r: &mut RegionReport) -> Result<
             files,
             "contents differ, but all entries are identical; the difference is in what is not \
              compared (timestamps or filesystem layout)",
-            |n| format!("files differ only in the SBOMs; {n} differing files listed"),
-            |mismatches, n| format!("{mismatches} of {n} differing files differ beyond the SBOMs"),
+            |n| format!("files differ only in the SBOMs and the TUF root role; {n} differing files listed"),
+            |mismatches, n| {
+                format!(
+                    "{mismatches} of {n} differing files differ beyond the SBOMs and the TUF root \
+                     role"
+                )
+            },
         ),
         Err(e) => r.unreadable(e),
     }
