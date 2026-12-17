@@ -392,10 +392,16 @@ fn normalize_pe(data: &[u8], pe: &PeImage, allowed: &BTreeSet<(String, usize)>) 
 
 /// Why a ROOT-A file whose contents differ is expected to differ, if it is.
 fn expected_root_difference(path: &[u8]) -> Option<&'static str> {
-    SBOMS
-        .iter()
-        .any(|s| path.ends_with(s))
-        .then_some("SBOM; skipped, sbomtool output is not reproducible")
+    if SBOMS.iter().any(|s| path.ends_with(s)) {
+        Some("SBOM; skipped, sbomtool output is not reproducible")
+    } else if path.ends_with(TUF_ROOT_ROLE) {
+        Some(
+            "TUF root role; skipped, the rebuild embeds a placeholder since the source does not \
+             hold the root role the image was built with",
+        )
+    } else {
+        None
+    }
 }
 
 fn report(path: &[u8], status: Status, detail: impl Into<String>) -> FileReport {
@@ -822,18 +828,10 @@ fn compare_contents<E: FileTree, A: FileTree>(
     } else if let Some(reason) = expected_root_difference(path) {
         report(path, Status::ExpectedDifference, reason)
     } else {
-        // A wrong root role is the likely cause, and the user's to fix.
-        let hint = if path.ends_with(TUF_ROOT_ROLE) {
-            "; the rebuild embeds the root role that twoliter verify ami --root-role names (by \
-             default the source's highest-numbered <N>.root.json), so pass the one the AMI was \
-             built with"
-        } else {
-            ""
-        };
         report(
             path,
             Status::Mismatch,
-            format!("contents differ ({expected} vs {actual}){hint}"),
+            format!("contents differ ({expected} vs {actual})"),
         )
     })
 }
@@ -1207,15 +1205,13 @@ pub(crate) mod tests {
             ("/etc/ca.crt", b"ca2", 3),
             // Kernel modules must match like any other file.
             ("/m/xfs.ko", b"module~key2", 11),
-            // The root role must match like any other file: the rebuild embeds the public one.
+            // The rebuild embeds a placeholder root role.
             (role, b"not json", 8),
             (SBOM, a, a.len() as u64),
         ]);
         let reports = compare_trees(&expected, &actual, 1 << 20).unwrap();
         let big = reports.iter().find(|r| r.path == "/big").unwrap();
         assert!(big.detail.contains("not read"), "{big:?}");
-        let root_role = reports.iter().find(|r| r.path == role).unwrap();
-        assert!(root_role.detail.contains("--root-role"), "{root_role:?}");
         assert_statuses(
             reports,
             &[
@@ -1223,7 +1219,7 @@ pub(crate) mod tests {
                 ("/big", Status::Mismatch),
                 ("/etc/ca.crt", Status::Mismatch),
                 ("/m/xfs.ko", Status::Mismatch),
-                (role, Status::Mismatch),
+                (role, Status::ExpectedDifference),
                 (SBOM, Status::ExpectedDifference),
             ],
         );
