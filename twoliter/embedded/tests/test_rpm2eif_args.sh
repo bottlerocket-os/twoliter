@@ -40,6 +40,7 @@ run_rpm2eif() {
   local out
   out=$(
     VERSION_ID=x BUILD_ID=x IMAGE_NAME=x VARIANT=x VARIANT_NAME=x ARCH=x86_64 \
+    BUILD_ID_TIMESTAMP=1700000000 \
     bash "${RPM2EIF}" "$@" 2>&1
   ) || true
   printf "%s" "${out}"
